@@ -162,7 +162,7 @@ jobs:
         timeout 15s ./target/release/rdnsx query example.com --a --silent --timeout 5 || echo "Query test completed"
 
     - name: Upload build artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: rdnsx-linux-x86_64
         path: target/release/rdnsx
@@ -221,7 +221,7 @@ jobs:
       shell: bash
 
     - name: Upload build artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: rdnsx-${{ matrix.name }}
         path: target/${{ matrix.target }}/release/rdnsx${{ matrix.os == 'windows-latest' && '.exe' || '' }}
