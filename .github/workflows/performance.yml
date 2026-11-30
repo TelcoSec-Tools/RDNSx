@@ -76,7 +76,7 @@ jobs:
         echo "EOF" >> $GITHUB_OUTPUT
 
     - name: Upload baseline data
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: performance-baseline
         path: baseline.json
