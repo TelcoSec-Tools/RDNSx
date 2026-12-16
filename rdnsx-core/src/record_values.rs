@@ -155,25 +155,46 @@ impl std::fmt::Display for RecordValue {
                 cert_type,
                 key_tag,
                 algorithm,
-                ..
+                certificate,
             } => {
-                write!(f, "{} {} {}", cert_type, key_tag, algorithm)
+                write!(
+                    f,
+                    "{} {} {} {}",
+                    cert_type,
+                    key_tag,
+                    algorithm,
+                    encode_base64(certificate)
+                )
             }
             RecordValue::Dnskey {
                 flags,
                 protocol,
                 algorithm,
-                ..
+                public_key,
             } => {
-                write!(f, "{} {} {}", flags, protocol, algorithm)
+                write!(
+                    f,
+                    "{} {} {} {}",
+                    flags,
+                    protocol,
+                    algorithm,
+                    encode_base64(public_key)
+                )
             }
             RecordValue::Ds {
                 key_tag,
                 algorithm,
                 digest_type,
-                ..
+                digest,
             } => {
-                write!(f, "{} {} {}", key_tag, algorithm, digest_type)
+                write!(
+                    f,
+                    "{} {} {} {}",
+                    key_tag,
+                    algorithm,
+                    digest_type,
+                    hex::encode(digest)
+                )
             }
             RecordValue::Hinfo { cpu, os } => write!(f, "{} {}", cpu, os),
             RecordValue::Https {
@@ -181,15 +202,26 @@ impl std::fmt::Display for RecordValue {
                 target,
                 params,
             } => {
-                write!(f, "{} {} {}", priority, target, params.join(" "))
+                if params.is_empty() {
+                    write!(f, "{} {}", priority, target)
+                } else {
+                    write!(f, "{} {} {}", priority, target, params.join(" "))
+                }
             }
             RecordValue::Key {
                 flags,
                 protocol,
                 algorithm,
-                ..
+                public_key,
             } => {
-                write!(f, "{} {} {}", flags, protocol, algorithm)
+                write!(
+                    f,
+                    "{} {} {} {}",
+                    flags,
+                    protocol,
+                    algorithm,
+                    encode_base64(public_key)
+                )
             }
             RecordValue::Loc {
                 latitude,
@@ -226,24 +258,41 @@ impl std::fmt::Display for RecordValue {
             RecordValue::Sshfp {
                 algorithm,
                 fingerprint_type,
-                ..
+                fingerprint,
             } => {
-                write!(f, "{} {}", algorithm, fingerprint_type)
+                write!(
+                    f,
+                    "{} {} {}",
+                    algorithm,
+                    fingerprint_type,
+                    hex::encode(fingerprint)
+                )
             }
             RecordValue::Svcb {
                 priority,
                 target,
                 params,
             } => {
-                write!(f, "{} {} {}", priority, target, params.join(" "))
+                if params.is_empty() {
+                    write!(f, "{} {}", priority, target)
+                } else {
+                    write!(f, "{} {} {}", priority, target, params.join(" "))
+                }
             }
             RecordValue::Tlsa {
                 cert_usage,
                 selector,
                 matching_type,
-                ..
+                cert_data,
             } => {
-                write!(f, "{} {} {}", cert_usage, selector, matching_type)
+                write!(
+                    f,
+                    "{} {} {} {}",
+                    cert_usage,
+                    selector,
+                    matching_type,
+                    hex::encode(cert_data)
+                )
             }
             RecordValue::Uri {
                 priority,
@@ -256,4 +305,98 @@ impl std::fmt::Display for RecordValue {
             RecordValue::Empty => Ok(()),
         }
     }
+}
+
+/// Disambiguate untagged JSON `RecordValue` variants using the record's `RecordType`.
+impl RecordValue {
+    pub(crate) fn from_json_for_type(
+        record_type: crate::RecordType,
+        raw: serde_json::Value,
+    ) -> std::result::Result<Self, serde_json::Error> {
+        use crate::RecordType;
+
+        if raw.is_null() {
+            return Ok(RecordValue::Empty);
+        }
+
+        if let Some(s) = raw.as_str() {
+            return match record_type {
+                RecordType::A | RecordType::Aaaa => {
+                    if let Ok(ip) = s.parse::<IpAddr>() {
+                        Ok(RecordValue::Ip(ip))
+                    } else {
+                        Ok(RecordValue::Other(s.to_string()))
+                    }
+                }
+                RecordType::Txt => Ok(RecordValue::Text(s.to_string())),
+                RecordType::Cname | RecordType::Ns | RecordType::Ptr | RecordType::Dname => {
+                    Ok(RecordValue::Domain(s.to_string()))
+                }
+                _ => {
+                    if let Ok(ip) = s.parse::<IpAddr>() {
+                        Ok(RecordValue::Ip(ip))
+                    } else {
+                        Ok(RecordValue::Other(s.to_string()))
+                    }
+                }
+            };
+        }
+
+        let parsed: RecordValue = serde_json::from_value(raw)?;
+        Ok(match (record_type, parsed) {
+            (
+                RecordType::Key,
+                RecordValue::Dnskey {
+                    flags,
+                    protocol,
+                    algorithm,
+                    public_key,
+                },
+            ) => RecordValue::Key {
+                flags,
+                protocol,
+                algorithm,
+                public_key,
+            },
+            (
+                RecordType::Svcb,
+                RecordValue::Https {
+                    priority,
+                    target,
+                    params,
+                },
+            ) => RecordValue::Svcb {
+                priority,
+                target,
+                params,
+            },
+            (_, other) => other,
+        })
+    }
+}
+
+/// Standard RFC 4648 Base64 encoder for DNSKEY / KEY / CERT presentation format.
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }

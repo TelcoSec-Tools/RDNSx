@@ -82,14 +82,8 @@ pub fn read_wordlist(source: &str) -> Result<Vec<String>> {
 
 /// Parse IP network range (CIDR) into individual IPs with a maximum count limit
 pub fn parse_ip_range_limited(range: &str, max_ips: usize) -> Result<Vec<std::net::IpAddr>> {
-    use ipnetwork::IpNetwork;
-
-    let network: IpNetwork = range
-        .parse()
-        .map_err(|e| DnsxError::invalid_input(format!("Invalid IP range {}: {}", range, e)))?;
-
-    let ips: Vec<std::net::IpAddr> = network.iter().take(max_ips).collect();
-    Ok(ips)
+    let network = crate::utils::parse_ip_range(range)?;
+    Ok(network.iter().take(max_ips).collect())
 }
 
 /// Parse IP network range (CIDR) into individual IPs (capped at 65536 to prevent OOM)
@@ -99,38 +93,10 @@ pub fn parse_ip_range(range: &str) -> Result<Vec<std::net::IpAddr>> {
 
 /// Parse ASN format (AS12345)
 pub fn parse_asn(asn_str: &str) -> Result<u32> {
-    let asn_str = asn_str.trim();
-    if asn_str.to_uppercase().starts_with("AS") {
-        let num_str = &asn_str[2..];
-        num_str
-            .parse::<u32>()
-            .map_err(|e| DnsxError::invalid_input(format!("Invalid ASN {}: {}", asn_str, e)))
-    } else {
-        asn_str
-            .parse::<u32>()
-            .map_err(|e| DnsxError::invalid_input(format!("Invalid ASN {}: {}", asn_str, e)))
-    }
+    crate::utils::parse_asn(asn_str)
 }
 
 /// Reverse DNS lookup for an IP address (PTR record)
 pub fn reverse_ip(ip: &std::net::IpAddr) -> String {
-    match ip {
-        std::net::IpAddr::V4(ipv4) => {
-            let octets = ipv4.octets();
-            format!(
-                "{}.{}.{}.{}.in-addr.arpa",
-                octets[3], octets[2], octets[1], octets[0]
-            )
-        }
-        std::net::IpAddr::V6(ipv6) => {
-            // Convert IPv6 to reverse DNS format
-            let segments = ipv6.octets();
-            let mut result = String::new();
-            for &byte in segments.iter().rev() {
-                result.push_str(&format!("{:x}.{:x}.", byte & 0xf, (byte >> 4) & 0xf));
-            }
-            result.push_str("ip6.arpa");
-            result
-        }
-    }
+    crate::utils::reverse_ip_addr(ip)
 }

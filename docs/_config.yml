@@ -72,16 +72,13 @@ software:
   application_category: "DeveloperApplication"
   operating_system: "Cross-platform"
   programming_language: "Rust"
-  version: "1.0.0"
+  version: "0.1.0"
   author:
     name: "TelcoSec"
     url: "https://github.com/TelcoSec-Tools"
   offers:
     price: "0"
     price_currency: "USD"
-  aggregate_rating:
-    rating_value: "5.0"
-    review_count: "10"
 
 # Additional SEO settings
 seo:

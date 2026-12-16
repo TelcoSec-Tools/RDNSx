@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
-use crate::commands::{bruteforce, enumerate, ptr, query};
+use crate::commands::{bruteforce, enumerate, ptr, query, threegpp};
 use rdnsx_core::config::Config as CoreConfig;
 
 #[derive(Parser)]
@@ -75,6 +75,9 @@ pub enum Commands {
     Ptr(ptr::PtrArgs),
     /// Advanced DNS enumeration techniques (including ASN enumeration)
     Enumerate(enumerate::EnumerateArgs),
+    /// 3GPP & telecom DNS discovery (TS 23.003 PLMN/APN/TAC/ePDG, TS 29.303 S-NAPTR, E.164 ENUM)
+    #[command(name = "3gpp", alias = "threegpp")]
+    ThreeGpp(threegpp::ThreeGppArgs),
 }
 
 impl Cli {
@@ -126,6 +129,7 @@ impl Cli {
             Commands::Bruteforce(args) => bruteforce::run(args, config).await,
             Commands::Ptr(args) => ptr::run(args, config).await,
             Commands::Enumerate(args) => enumerate::run(args, config).await,
+            Commands::ThreeGpp(args) => threegpp::run(args, config).await,
         }
     }
 }

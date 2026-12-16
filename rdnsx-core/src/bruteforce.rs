@@ -67,17 +67,20 @@ impl Bruteforcer {
             .collect())
     }
 
-    /// Enumerate subdomains and return all DNS records found.
-    ///
-    /// Candidates are resolved with at most `concurrency` queries in flight, so
-    /// memory stays flat regardless of wordlist size.
-    pub async fn enumerate_with_records(
+    /// Enumerate subdomains and invoke `on_found` incrementally as matches arrive,
+    /// keeping memory bounded regardless of wordlist or result size.
+    pub async fn enumerate_for_each<H, Fut>(
         &self,
         domain: &str,
         wordlist_source: &str,
         placeholder: &str,
         record_type: RecordType,
-    ) -> Result<Vec<(String, Vec<DnsRecord>)>> {
+        mut on_found: H,
+    ) -> Result<()>
+    where
+        H: FnMut(String, Vec<DnsRecord>) -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
         let words = read_wordlist(wordlist_source)?;
         debug!("Loaded {} words from wordlist", words.len());
 
@@ -87,7 +90,7 @@ impl Bruteforcer {
         let client = &self.client;
         let filter = self.wildcard_filter.as_ref();
 
-        let found: Vec<(String, Vec<DnsRecord>)> = stream::iter(subdomains)
+        let mut stream = stream::iter(subdomains)
             .map(|subdomain| async move {
                 let records = match client.query(&subdomain, record_type).await {
                     Ok(records) if !records.is_empty() => records,
@@ -103,11 +106,40 @@ impl Bruteforcer {
                     Some((subdomain, records))
                 }
             })
-            .buffer_unordered(self.concurrency)
-            .filter_map(|result| async move { result })
-            .collect()
-            .await;
+            .buffer_unordered(self.concurrency);
 
+        while let Some(item) = stream.next().await {
+            if let Some((subdomain, records)) = item {
+                on_found(subdomain, records).await?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Enumerate subdomains and return all DNS records found.
+    ///
+    /// Candidates are resolved with at most `concurrency` queries in flight, so
+    /// memory stays flat regardless of wordlist size.
+    pub async fn enumerate_with_records(
+        &self,
+        domain: &str,
+        wordlist_source: &str,
+        placeholder: &str,
+        record_type: RecordType,
+    ) -> Result<Vec<(String, Vec<DnsRecord>)>> {
+        let mut found = Vec::new();
+        self.enumerate_for_each(
+            domain,
+            wordlist_source,
+            placeholder,
+            record_type,
+            |subdomain, records| {
+                found.push((subdomain, records));
+                async { Ok(()) }
+            },
+        )
+        .await?;
         Ok(found)
     }
 }

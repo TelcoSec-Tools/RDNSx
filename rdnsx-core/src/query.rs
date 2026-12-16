@@ -171,6 +171,12 @@ pub fn parse_rdata(rdata: &RData) -> Result<RecordValue> {
             tag: caa.tag.as_str().to_string(),
             value: String::from_utf8_lossy(&caa.value).to_string(),
         }),
+        RData::CERT(cert) => Ok(RecordValue::Cert {
+            cert_type: u16::from(cert.cert_type),
+            key_tag: cert.key_tag,
+            algorithm: u8::from(cert.algorithm),
+            certificate: cert.cert_data.clone(),
+        }),
         RData::SSHFP(sshfp) => Ok(RecordValue::Sshfp {
             algorithm: sshfp.algorithm.into(),
             fingerprint_type: sshfp.fingerprint_type.into(),
@@ -182,11 +188,6 @@ pub fn parse_rdata(rdata: &RData) -> Result<RecordValue> {
             matching_type: tlsa.matching.into(),
             cert_data: tlsa.cert_data.to_vec(),
         }),
-        // RData::URI(uri) => Ok(RecordValue::Uri {
-        //     priority: uri.priority(),
-        //     weight: uri.weight(),
-        //     target: String::from_utf8_lossy(uri.target()).to_string(),
-        // }),
         RData::NAPTR(naptr) => Ok(RecordValue::Naptr {
             order: naptr.order,
             preference: naptr.preference,
@@ -199,30 +200,8 @@ pub fn parse_rdata(rdata: &RData) -> Result<RecordValue> {
             cpu: String::from_utf8_lossy(&hinfo.cpu).to_string(),
             os: String::from_utf8_lossy(&hinfo.os).to_string(),
         }),
-        // RData::LOC(loc) => Ok(RecordValue::Loc {
-        //     version: loc.version(),
-        //     size: loc.size(),
-        //     horiz_pre: loc.horiz_pre(),
-        //     vert_pre: loc.vert_pre(),
-        //     latitude: loc.latitude(),
-        //     longitude: loc.longitude(),
-        //     altitude: loc.altitude(),
-        // }),
         RData::Unknown { code, rdata: raw } => {
-            if let Some(value) = decode_unknown(u16::from(*code), &raw.anything) {
-                return Ok(value);
-            }
-            let hex = raw
-                .anything
-                .iter()
-                .map(|b| format!("{:02x}", b))
-                .collect::<String>();
-            Ok(RecordValue::Other(format!(
-                "TYPE{} \\# {} {}",
-                u16::from(*code),
-                raw.anything.len(),
-                hex
-            )))
+            Ok(decode_unknown_rdata(u16::from(*code), &raw.anything))
         }
         RData::HTTPS(https) => Ok(RecordValue::Https {
             priority: https.svc_priority,
@@ -242,6 +221,13 @@ pub fn parse_rdata(rdata: &RData) -> Result<RecordValue> {
                 .map(|(k, v)| format!("{}={}", k, v))
                 .collect(),
         }),
+        #[allow(deprecated)]
+        RData::DNSSEC(DNSSECRData::KEY(key)) => Ok(RecordValue::Key {
+            flags: key.flags(),
+            protocol: u8::from(key.protocol()),
+            algorithm: u8::from(key.algorithm()),
+            public_key: key.public_key().to_vec(),
+        }),
         RData::DNSSEC(DNSSECRData::DNSKEY(key)) => Ok(RecordValue::Dnskey {
             flags: key.flags(),
             protocol: 3,
@@ -259,28 +245,57 @@ pub fn parse_rdata(rdata: &RData) -> Result<RecordValue> {
     }
 }
 
-/// Decode record types hickory leaves as raw data: LOC (RFC 1876) and URI (RFC 7553)
-fn decode_unknown(code: u16, data: &[u8]) -> Option<RecordValue> {
-    let u32_at = |i: usize| -> Option<u32> {
-        Some(u32::from_be_bytes(data.get(i..i + 4)?.try_into().ok()?))
-    };
+/// Decode RFC wire formats for RR types that `hickory-proto` represents via `RData::Unknown`:
+/// - `18` (`AFSDB`, RFC 1183): `u16 subtype + domain-name`
+/// - `29` (`LOC`, RFC 1876): 16-byte geographic location structure
+/// - `39` (`DNAME`, RFC 6672): `domain-name`
+/// - `256` (`URI`, RFC 7553): `u16 priority + u16 weight + UTF-8 target`
+fn decode_unknown_rdata(code: u16, bytes: &[u8]) -> RecordValue {
+    use hickory_resolver::proto::rr::Name;
+    use hickory_resolver::proto::serialize::binary::BinDecodable;
+
     match code {
-        29 if data.len() == 16 && data[0] == 0 => Some(RecordValue::Loc {
-            version: data[0],
-            size: data[1],
-            horiz_pre: data[2],
-            vert_pre: data[3],
-            latitude: u32_at(4)?,
-            longitude: u32_at(8)?,
-            altitude: u32_at(12)?,
-        }),
-        256 if data.len() >= 4 => Some(RecordValue::Uri {
-            priority: u16::from_be_bytes([data[0], data[1]]),
-            weight: u16::from_be_bytes([data[2], data[3]]),
-            target: String::from_utf8_lossy(&data[4..]).to_string(),
-        }),
-        _ => None,
+        18 if bytes.len() >= 3 => {
+            let subtype = u16::from_be_bytes([bytes[0], bytes[1]]);
+            if let Ok(host) = Name::from_bytes(&bytes[2..]) {
+                return RecordValue::Other(format!("{} {}", subtype, host));
+            }
+        }
+        29 if bytes.len() == 16 && bytes[0] == 0 => {
+            return RecordValue::Loc {
+                version: bytes[0],
+                size: bytes[1],
+                horiz_pre: bytes[2],
+                vert_pre: bytes[3],
+                latitude: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+                longitude: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+                altitude: u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            };
+        }
+        39 if !bytes.is_empty() => {
+            if let Ok(target) = Name::from_bytes(bytes) {
+                return RecordValue::Domain(target.to_string());
+            }
+        }
+        256 if bytes.len() >= 4 => {
+            let priority = u16::from_be_bytes([bytes[0], bytes[1]]);
+            let weight = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let target = String::from_utf8_lossy(&bytes[4..]).to_string();
+            return RecordValue::Uri {
+                priority,
+                weight,
+                target,
+            };
+        }
+        _ => {}
     }
+
+    RecordValue::Other(format!(
+        "TYPE{} \\# {} {}",
+        code,
+        bytes.len(),
+        hex::encode(bytes)
+    ))
 }
 
 #[cfg(test)]
@@ -292,7 +307,7 @@ mod decode_tests {
         let mut data = vec![0, 10, 0, 1];
         data.extend_from_slice(b"sip:alice@example.com");
         assert_eq!(
-            decode_unknown(256, &data).unwrap().to_string(),
+            decode_unknown_rdata(256, &data).to_string(),
             "10 1 sip:alice@example.com"
         );
     }
@@ -308,7 +323,7 @@ mod decode_tests {
         data.extend_from_slice(&(lon as u32).to_be_bytes());
         data.extend_from_slice(&(alt as u32).to_be_bytes());
         assert_eq!(
-            decode_unknown(29, &data).unwrap().to_string(),
+            decode_unknown_rdata(29, &data).to_string(),
             "51.500000 -0.250000 10.00m"
         );
     }

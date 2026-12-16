@@ -72,6 +72,9 @@ pub enum EnumerationTechnique {
     PassiveDns,
     /// Enumerate ASN information and associated IP ranges
     AsnEnumeration,
+    /// Enumerate 3GPP PLMN mobile core & public access infrastructure (MCC-MNC or *.3gppnetwork.org)
+    #[value(name = "3gpp", alias = "threegpp")]
+    ThreeGpp,
     /// Comprehensive enumeration (all techniques)
     Comprehensive,
 }
@@ -182,6 +185,16 @@ pub async fn run(args: EnumerateArgs, config: Config) -> Result<()> {
         EnumerationTechnique::AsnEnumeration => {
             perform_asn_enumeration(&enumerator, &args.target, &mut output).await?;
         }
+        EnumerationTechnique::ThreeGpp => {
+            let options = rdnsx_core::ThreeGppScanOptions {
+                concurrency: dns_options.concurrency,
+                ..Default::default()
+            };
+            let result = enumerator
+                .threegpp_enumeration(&args.target, &options)
+                .await?;
+            crate::commands::threegpp::write_plmn_result(&result, &mut output)?;
+        }
         EnumerationTechnique::Comprehensive => {
             perform_comprehensive_enumeration(
                 &enumerator,
@@ -224,80 +237,72 @@ async fn perform_zone_transfer(
     }
     output.write_line("")?;
 
-    match enumerator.zone_transfer(domain, nameservers).await {
-        Ok(result) => {
-            for record in &result.records {
-                sink.export(record).await;
-            }
-            output.write_line(&format!("📊 Zone Transfer Results for {}", result.domain))?;
-            output.write_line(&"=".repeat(50))?;
+    let result = enumerator.zone_transfer(domain, nameservers).await?;
+    for record in &result.records {
+        sink.export(record).await;
+    }
+    output.write_line(&format!("📊 Zone Transfer Results for {}", result.domain))?;
+    output.write_line(&"=".repeat(50))?;
 
-            if !result.successful_transfers.is_empty() {
-                output.write_line("✅ Successful transfers from:")?;
-                for ns in &result.successful_transfers {
-                    output.write_line(&format!("  • {}", ns))?;
-                }
-            }
-
-            if !result.incomplete_transfers.is_empty() {
-                output
-                    .write_line("\n⚠️  Incomplete transfers (stopped before the closing SOA):")?;
-                for ns in &result.incomplete_transfers {
-                    output.write_line(&format!("  • {}", ns))?;
-                }
-            }
-
-            if !result.failed_transfers.is_empty() {
-                output.write_line("\n❌ Failed transfers:")?;
-                for (ns, error) in &result.failed_transfers {
-                    output.write_line(&format!("  • {}: {}", ns, error))?;
-                }
-            }
-
-            output.write_line(&format!(
-                "\n📋 Discovered records: {}{}",
-                result.records.len(),
-                if result.records.is_empty() || result.complete {
-                    String::new()
-                } else {
-                    " (partial copy)".to_string()
-                }
-            ))?;
-            if result.skipped_records > 0 {
-                output.write_line(&format!(
-                    "   ({} records of unsupported types left out)",
-                    result.skipped_records
-                ))?;
-            }
-
-            if !result.records.is_empty() {
-                output.write_line("\n🔍 Record Summary:")?;
-                let mut record_types = std::collections::HashMap::new();
-
-                for record in &result.records {
-                    *record_types.entry(record.record_type).or_insert(0) += 1;
-                }
-
-                for (record_type, count) in record_types {
-                    output.write_line(&format!("  • {:?}: {} records", record_type, count))?;
-                }
-
-                output.write_line("\n📄 Detailed Records:")?;
-                for record in result.records.iter().take(20) {
-                    // Show first 20 records
-                    output.write_line(&format!("  {}", record))?;
-                }
-
-                if result.records.len() > 20 {
-                    output.write_line(&format!(
-                        "  ... and {} more records",
-                        result.records.len() - 20
-                    ))?;
-                }
-            }
+    if !result.successful_transfers.is_empty() {
+        output.write_line("✅ Successful transfers from:")?;
+        for ns in &result.successful_transfers {
+            output.write_line(&format!("  • {}", ns))?;
         }
-        Err(e) => {
-            eprintln!("❌ Zone transfer failed: {}", e);
+    }
+
+    if !result.incomplete_transfers.is_empty() {
+        output.write_line("\n⚠️  Incomplete transfers (stopped before the closing SOA):")?;
+        for ns in &result.incomplete_transfers {
+            output.write_line(&format!("  • {}", ns))?;
+        }
+    }
+
+    if !result.failed_transfers.is_empty() {
+        output.write_line("\n❌ Failed transfers:")?;
+        for (ns, error) in &result.failed_transfers {
+            output.write_line(&format!("  • {}: {}", ns, error))?;
+        }
+    }
+
+    output.write_line(&format!(
+        "\n📋 Discovered records: {}{}",
+        result.records.len(),
+        if result.records.is_empty() || result.complete {
+            String::new()
+        } else {
+            " (partial copy)".to_string()
+        }
+    ))?;
+    if result.skipped_records > 0 {
+        output.write_line(&format!(
+            "   ({} records of unsupported types left out)",
+            result.skipped_records
+        ))?;
+    }
+
+    if !result.records.is_empty() {
+        output.write_line("\n🔍 Record Summary:")?;
+        let mut record_types = std::collections::HashMap::new();
+
+        for record in &result.records {
+            *record_types.entry(record.record_type).or_insert(0) += 1;
+        }
+
+        for (record_type, count) in record_types {
+            output.write_line(&format!("  • {:?}: {} records", record_type, count))?;
+        }
+
+        output.write_line("\n📄 Detailed Records:")?;
+        for record in result.records.iter().take(20) {
+            output.write_line(&format!("  {}", record))?;
+        }
+
+        if result.records.len() > 20 {
+            output.write_line(&format!(
+                "  ... and {} more records",
+                result.records.len() - 20
+            ))?;
         }
     }
 
@@ -318,84 +323,74 @@ async fn perform_email_security_enumeration(
     output.write_line(&format!("🔐 Enumerating email security for: {}", domain))?;
     output.write_line("")?;
 
-    match enumerator.email_security_enumeration(domain).await {
-        Ok(result) => {
-            output.write_line(&format!("📧 Email Security Analysis for {}", result.domain))?;
-            output.write_line(&"=".repeat(50))?;
+    let result = enumerator.email_security_enumeration(domain).await?;
+    output.write_line(&format!("📧 Email Security Analysis for {}", result.domain))?;
+    output.write_line(&"=".repeat(50))?;
 
-            if !result.spf_records.is_empty() {
-                output.write_line("\n📋 SPF Records:")?;
-                for (i, spf) in result.spf_records.iter().enumerate() {
-                    output.write_line(&format!("  {}. {}", i + 1, spf.content))?;
-                    output.write_line(&format!("     (via: {})", spf.resolver))?;
-                }
-            } else {
-                output.write_line("\n❌ No SPF records found")?;
-            }
-
-            if let Some(dmarc) = &result.dmarc_record {
-                output.write_line(&format!(
-                    "\n🔒 DMARC Record{}:",
-                    result
-                        .dmarc_domain
-                        .as_deref()
-                        .filter(|d| *d != domain.trim_end_matches('.'))
-                        .map(|d| format!(" (inherited from {})", d))
-                        .unwrap_or_default()
-                ))?;
-                output.write_line(&format!("  {}", dmarc.content))?;
-                output.write_line(&format!("  (via: {})", dmarc.resolver))?;
-            } else {
-                output.write_line("\n❌ No DMARC record found")?;
-            }
-
-            if !result.dkim_selectors.is_empty() {
-                output.write_line("\n🔑 DKIM Selectors:")?;
-                for dkim in &result.dkim_selectors {
-                    output.write_line(&format!("  • {}: {}", dkim.selector, dkim.record))?;
-                }
-            } else {
-                output.write_line("\n❌ No DKIM selectors found")?;
-            }
-
-            let mut warnings: Vec<&String> = Vec::new();
-            let mut advice: Vec<&String> = Vec::new();
-            if let Some(a) = &result.spf_analysis {
-                warnings.extend(&a.warnings);
-                advice.extend(&a.recommendations);
-            }
-            if let Some(a) = &result.dmarc_analysis {
-                warnings.extend(&a.warnings);
-                advice.extend(&a.recommendations);
-            }
-            if !warnings.is_empty() {
-                output.write_line("\n⚠️  Issues:")?;
-                for w in warnings {
-                    output.write_line(&format!("  • {}", w))?;
-                }
-            }
-
-            // Provide security recommendations
-            output.write_line("\n💡 Security Recommendations:")?;
-            for line in advice {
-                output.write_line(&format!("  • {}", line))?;
-            }
-
-            if result.spf_records.is_empty() {
-                output.write_line("  • Add SPF record to prevent email spoofing")?;
-            }
-
-            if result.dmarc_record.is_none() {
-                output.write_line("  • Add DMARC record for email authentication")?;
-            }
-
-            if result.dkim_selectors.is_empty() {
-                output.write_line("  • Configure DKIM for email signing")?;
-            }
+    if !result.spf_records.is_empty() {
+        output.write_line("\n📋 SPF Records:")?;
+        for (i, spf) in result.spf_records.iter().enumerate() {
+            output.write_line(&format!("  {}. {}", i + 1, spf.content))?;
+            output.write_line(&format!("     (via: {})", spf.resolver))?;
         }
-        Err(e) => {
-            eprintln!("❌ Email security enumeration failed: {}", e);
+    } else {
+        output.write_line("\n❌ No SPF records found")?;
+    }
+
+    if let Some(dmarc) = &result.dmarc_record {
+        output.write_line(&format!(
+            "\n🔒 DMARC Record{}:",
+            result
+                .dmarc_domain
+                .as_deref()
+                .filter(|d| *d != domain.trim_end_matches('.'))
+                .map(|d| format!(" (inherited from {})", d))
+                .unwrap_or_default()
+        ))?;
+        output.write_line(&format!("  {}", dmarc.content))?;
+        output.write_line(&format!("  (via: {})", dmarc.resolver))?;
+    } else {
+        output.write_line("\n❌ No DMARC record found")?;
+    }
+
+    if !result.dkim_selectors.is_empty() {
+        output.write_line("\n🔑 DKIM Selectors:")?;
+        for dkim in &result.dkim_selectors {
+            output.write_line(&format!("  • {}: {}", dkim.selector, dkim.record))?;
         }
+    } else {
+        output.write_line("\n❌ No DKIM selectors found")?;
+    }
+
+    let mut warnings: Vec<&String> = Vec::new();
+    let mut advice: Vec<&String> = Vec::new();
+    if let Some(a) = &result.spf_analysis {
+        warnings.extend(&a.warnings);
+        advice.extend(&a.recommendations);
+    }
+    if let Some(a) = &result.dmarc_analysis {
+        warnings.extend(&a.warnings);
+        advice.extend(&a.recommendations);
+    }
+    if !warnings.is_empty() {
+        output.write_line("\n⚠️  Issues:")?;
+        for w in warnings {
+            output.write_line(&format!("  • {}", w))?;
+        }
+    }
+
+    output.write_line("\n💡 Security Recommendations:")?;
+    for line in advice {
+        output.write_line(&format!("  • {}", line))?;
+    }
+    if result.spf_records.is_empty() {
+        output.write_line("  • Add SPF record to prevent email spoofing")?;
+    }
+    if result.dmarc_record.is_none() {
+        output.write_line("  • Add DMARC record for email authentication")?;
+    }
+    if result.dkim_selectors.is_empty() {
+        output.write_line("  • Configure DKIM for email signing")?;
     }
 
     Ok(())
@@ -415,70 +410,78 @@ async fn perform_cdn_detection(
     output.write_line(&format!("🌐 Detecting CDN usage for: {}", domain))?;
     output.write_line("")?;
 
-    match enumerator.cdn_detection(domain).await {
-        Ok(result) => {
-            output.write_line(&format!("🚀 CDN Detection Results for {}", result.domain))?;
-            output.write_line(&"=".repeat(50))?;
+    let result = enumerator.cdn_detection(domain).await?;
+    output.write_line(&format!("🚀 CDN Detection Results for {}", result.domain))?;
+    output.write_line(&"=".repeat(50))?;
 
-            if result.analysis.is_behind_cdn {
-                output.write_line(&format!(
-                    "✅ Behind a CDN: {} (confidence {:.0}%)",
-                    result.cdn_provider.as_deref().unwrap_or("unknown"),
-                    result.analysis.confidence_score * 100.0
-                ))?;
-            } else {
-                output.write_line("❌ No CDN detected")?;
-            }
+    if result.analysis.is_behind_cdn {
+        output.write_line(&format!(
+            "✅ Behind a CDN: {} (confidence {:.0}%)",
+            result.cdn_provider.as_deref().unwrap_or("unknown"),
+            result.analysis.confidence_score * 100.0
+        ))?;
+    } else {
+        output.write_line("❌ No CDN detected")?;
+    }
 
-            if !result.analysis.detection_reasons.is_empty() {
-                output.write_line("\n🔎 Evidence:")?;
-                for reason in &result.analysis.detection_reasons {
-                    output.write_line(&format!("  • {}", reason))?;
-                }
-            }
-
-            if !result.cname_chain.is_empty() {
-                output.write_line("\n🔗 CNAME Chain:")?;
-                for (i, hop) in result.cname_chain.iter().enumerate() {
-                    output.write_line(&format!("  {}. {} → {}", i + 1, hop.from, hop.to))?;
-                }
-            }
-
-            if !result.addresses.is_empty() {
-                output.write_line("\n🏠 Addresses:")?;
-                for ip in &result.addresses {
-                    output.write_line(&format!("  • {}", ip))?;
-                }
-            }
-
-            if let Some(asn) = result
-                .analysis
-                .origin_server_info
-                .as_ref()
-                .and_then(|o| o.asn_info.as_ref())
-            {
-                output.write_line(&format!(
-                    "\n🏢 Owner of {}: AS{} {} ({}, registry country {})",
-                    result
-                        .origin_ip
-                        .map(|ip| ip.to_string())
-                        .unwrap_or_default(),
-                    asn.asn,
-                    asn.organization,
-                    asn.prefix.as_deref().unwrap_or("?"),
-                    asn.country.as_deref().unwrap_or("?")
-                ))?;
-            }
-
-            if !result.analysis.security_implications.is_empty() {
-                output.write_line("\n💡 Insights:")?;
-                for line in &result.analysis.security_implications {
-                    output.write_line(&format!("  • {}", line))?;
-                }
-            }
+    if !result.analysis.detection_reasons.is_empty() {
+        output.write_line("\n🔎 Evidence:")?;
+        for reason in &result.analysis.detection_reasons {
+            output.write_line(&format!("  • {}", reason))?;
         }
-        Err(e) => {
-            eprintln!("❌ CDN detection failed: {}", e);
+    }
+
+    if !result.cname_chain.is_empty() {
+        output.write_line("\n🔗 CNAME Chain:")?;
+        for (i, hop) in result.cname_chain.iter().enumerate() {
+            output.write_line(&format!("  {}. {} → {}", i + 1, hop.from, hop.to))?;
+        }
+    }
+
+    if !result.addresses.is_empty() {
+        output.write_line("\n🏠 Addresses:")?;
+        for ip in &result.addresses {
+            output.write_line(&format!("  • {}", ip))?;
+        }
+    }
+
+    if let Some(asn) = result
+        .analysis
+        .origin_server_info
+        .as_ref()
+        .and_then(|o| o.asn_info.as_ref())
+    {
+        output.write_line(&format!(
+            "\n🏢 Owner of {}: AS{} {} ({}, registry country {})",
+            result
+                .origin_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
+            asn.asn,
+            asn.organization,
+            asn.prefix.as_deref().unwrap_or("?"),
+            asn.country.as_deref().unwrap_or("?")
+        ))?;
+    }
+
+    if let Some(ttl) = &result.ttl_analysis {
+        output.write_line(&format!(
+            "\n⏱️  TTL Profile: avg={}s (min={}s, max={}s)",
+            ttl.average_ttl, ttl.min_ttl, ttl.max_ttl
+        ))?;
+    }
+
+    if let Some(geo) = &result.geographic_distribution {
+        output.write_line(&format!(
+            "🌍 Network Spread: {} ASN(s), {} network(s), {} registry country(ies)",
+            geo.unique_asns, geo.unique_networks, geo.unique_registry_countries
+        ))?;
+    }
+
+    if !result.analysis.security_implications.is_empty() {
+        output.write_line("\n💡 Insights:")?;
+        for line in &result.analysis.security_implications {
+            output.write_line(&format!("  • {}", line))?;
         }
     }
 
@@ -499,55 +502,47 @@ async fn perform_ipv6_enumeration(
     output.write_line(&format!("🌐 Enumerating IPv6 deployment for: {}", domain))?;
     output.write_line("")?;
 
-    match enumerator.ipv6_enumeration(domain).await {
-        Ok(result) => {
-            output.write_line(&format!(
-                "🌐 IPv6 Enumeration Results for {}",
-                result.domain
-            ))?;
-            output.write_line(&"=".repeat(50))?;
+    let result = enumerator.ipv6_enumeration(domain).await?;
+    output.write_line(&format!(
+        "🌐 IPv6 Enumeration Results for {}",
+        result.domain
+    ))?;
+    output.write_line(&"=".repeat(50))?;
 
-            if !result.ipv4_addresses.is_empty() {
-                output.write_line("\n🔢 IPv4 Addresses:")?;
-                for ip in &result.ipv4_addresses {
-                    output.write_line(&format!("  • {}", ip))?;
-                }
-            }
-
-            if !result.ipv6_addresses.is_empty() {
-                output.write_line("\n🔢 IPv6 Addresses:")?;
-                for ip in &result.ipv6_addresses {
-                    output.write_line(&format!("  • {}", ip))?;
-                }
-            }
-
-            output.write_line("\n📊 Deployment Analysis:")?;
-            output.write_line(&format!(
-                "  • IPv4 addresses: {}",
-                result.ipv4_addresses.len()
-            ))?;
-            output.write_line(&format!(
-                "  • IPv6 addresses: {}",
-                result.ipv6_addresses.len()
-            ))?;
-
-            if result.dual_stack {
-                output.write_line("  • 🌐 Dual-stack deployment (IPv4 + IPv6)")?;
-            } else if result.ipv6_only {
-                output.write_line("  • 🆕 IPv6-only deployment")?;
-            } else {
-                output.write_line("  • 📡 IPv4-only deployment")?;
-            }
-
-            if result.ipv6_addresses.is_empty() {
-                output.write_line(
-                    "\n💡 Recommendation: Consider enabling IPv6 for better connectivity",
-                )?;
-            }
+    if !result.ipv4_addresses.is_empty() {
+        output.write_line("\n🔢 IPv4 Addresses:")?;
+        for ip in &result.ipv4_addresses {
+            output.write_line(&format!("  • {}", ip))?;
         }
-        Err(e) => {
-            eprintln!("❌ IPv6 enumeration failed: {}", e);
+    }
+
+    if !result.ipv6_addresses.is_empty() {
+        output.write_line("\n🔢 IPv6 Addresses:")?;
+        for ip in &result.ipv6_addresses {
+            output.write_line(&format!("  • {}", ip))?;
         }
+    }
+
+    output.write_line("\n📊 Deployment Analysis:")?;
+    output.write_line(&format!(
+        "  • IPv4 addresses: {}",
+        result.ipv4_addresses.len()
+    ))?;
+    output.write_line(&format!(
+        "  • IPv6 addresses: {}",
+        result.ipv6_addresses.len()
+    ))?;
+
+    if result.dual_stack {
+        output.write_line("  • 🌐 Dual-stack deployment (IPv4 + IPv6)")?;
+    } else if result.ipv6_only {
+        output.write_line("  • 🆕 IPv6-only deployment")?;
+    } else {
+        output.write_line("  • 📡 IPv4-only deployment")?;
+    }
+
+    if result.ipv6_addresses.is_empty() {
+        output.write_line("\n💡 Recommendation: Consider enabling IPv6 for better connectivity")?;
     }
 
     Ok(())
@@ -586,12 +581,15 @@ async fn perform_server_fingerprinting(
     output.write_line("")?;
 
     let yes_no = |b: bool| if b { "✅" } else { "❌" };
+    let mut any_succeeded = false;
+    let mut last_err = None;
     for ns in targets.servers {
         match enumerator
             .server_fingerprinting_for_zone(ns, targets.zone)
             .await
         {
             Ok(fp) => {
+                any_succeeded = true;
                 output.write_line(&format!(
                     "🖥️  DNS Server: {} ({})",
                     fp.server,
@@ -621,7 +619,14 @@ async fn perform_server_fingerprinting(
             }
             Err(e) => {
                 eprintln!("❌ Failed to fingerprint {}: {}", ns, e);
+                last_err = Some(e);
             }
+        }
+    }
+
+    if !any_succeeded {
+        if let Some(err) = last_err {
+            return Err(err.into());
         }
     }
 
@@ -645,81 +650,75 @@ async fn perform_dnssec_enumeration(
     ))?;
     output.write_line("")?;
 
-    match enumerator.dnssec_enumeration(domain).await {
-        Ok(result) => {
-            output.write_line(&format!("🔐 DNSSEC Analysis for {}", result.domain))?;
-            output.write_line(&"=".repeat(50))?;
+    let result = enumerator.dnssec_enumeration(domain).await?;
+    output.write_line(&format!("🔐 DNSSEC Analysis for {}", result.domain))?;
+    output.write_line(&"=".repeat(50))?;
 
-            output.write_line(&format!(
-                "DNSSEC Status: {}",
-                if result.dnssec_enabled {
-                    "✅ Enabled"
-                } else {
-                    "❌ Disabled"
-                }
-            ))?;
+    output.write_line(&format!(
+        "DNSSEC Status: {}",
+        if result.dnssec_enabled {
+            "✅ Enabled"
+        } else {
+            "❌ Disabled"
+        }
+    ))?;
 
-            if result.dnssec_enabled {
-                if !result.dnskey_records.is_empty() {
-                    output.write_line("\n🔑 DNSKEY Records:")?;
-                    for dnskey in &result.dnskey_records {
-                        output.write_line(&format!(
-                            "  • Key Tag: {}, Algorithm: {}, Flags: {}",
-                            dnskey.key_tag, dnskey.algorithm, dnskey.flags
-                        ))?;
-                    }
-                }
-
-                if !result.ds_records.is_empty() {
-                    output.write_line("\n📋 DS Records:")?;
-                    for ds in &result.ds_records {
-                        output.write_line(&format!(
-                            "  • Key Tag: {}, Algorithm: {}, Digest Type: {}",
-                            ds.key_tag, ds.algorithm, ds.digest_type
-                        ))?;
-                        let digest_preview = if ds.digest.len() >= 16 {
-                            &ds.digest[..16]
-                        } else {
-                            &ds.digest
-                        };
-                        output.write_line(&format!("    Digest: {}", digest_preview))?;
-                    }
-                }
-
-                output.write_line("\n📊 Record Counts:")?;
-                output.write_line(&format!("  • RRSIG records: {}", result.rrsig_records))?;
-                output.write_line(&format!("  • NSEC records: {}", result.nsec_records))?;
-                output.write_line(&format!("  • NSEC3PARAM records: {}", result.nsec3_records))?;
-
-                if let Some(chain) = &result.chain_validation {
-                    output.write_line(&format!(
-                        "\n⛓️  Chain of trust: {}",
-                        if chain.chain_valid {
-                            "✅ Valid"
-                        } else {
-                            "❌ Broken"
-                        }
-                    ))?;
-                    if let Some(status) = &chain.trust_anchor_status {
-                        output.write_line(&format!("  • {}", status))?;
-                    }
-                }
-
-                if !result.security_issues.is_empty() {
-                    output.write_line("\n⚠️  Security Issues:")?;
-                    for issue in &result.security_issues {
-                        output.write_line(&format!("  • {}", issue))?;
-                    }
-                } else {
-                    output.write_line("\n✅ No security issues detected")?;
-                }
-            } else {
-                output.write_line("\n💡 Recommendation: Enable DNSSEC for enhanced security")?;
+    if result.dnssec_enabled {
+        if !result.dnskey_records.is_empty() {
+            output.write_line("\n🔑 DNSKEY Records:")?;
+            for dnskey in &result.dnskey_records {
+                output.write_line(&format!(
+                    "  • Key Tag: {}, Algorithm: {}, Flags: {}",
+                    dnskey.key_tag, dnskey.algorithm, dnskey.flags
+                ))?;
             }
         }
-        Err(e) => {
-            eprintln!("❌ DNSSEC enumeration failed: {}", e);
+
+        if !result.ds_records.is_empty() {
+            output.write_line("\n📋 DS Records:")?;
+            for ds in &result.ds_records {
+                output.write_line(&format!(
+                    "  • Key Tag: {}, Algorithm: {}, Digest Type: {}",
+                    ds.key_tag, ds.algorithm, ds.digest_type
+                ))?;
+                let digest_preview = if ds.digest.len() >= 16 {
+                    &ds.digest[..16]
+                } else {
+                    &ds.digest
+                };
+                output.write_line(&format!("    Digest: {}", digest_preview))?;
+            }
         }
+
+        output.write_line("\n📊 Record Counts:")?;
+        output.write_line(&format!("  • RRSIG records: {}", result.rrsig_records))?;
+        output.write_line(&format!("  • NSEC records: {}", result.nsec_records))?;
+        output.write_line(&format!("  • NSEC3PARAM records: {}", result.nsec3_records))?;
+
+        if let Some(chain) = &result.chain_validation {
+            output.write_line(&format!(
+                "\n⛓️  Chain of trust: {}",
+                if chain.chain_valid {
+                    "✅ Valid"
+                } else {
+                    "❌ Broken"
+                }
+            ))?;
+            if let Some(status) = &chain.trust_anchor_status {
+                output.write_line(&format!("  • {}", status))?;
+            }
+        }
+
+        if !result.security_issues.is_empty() {
+            output.write_line("\n⚠️  Security Issues:")?;
+            for issue in &result.security_issues {
+                output.write_line(&format!("  • {}", issue))?;
+            }
+        } else {
+            output.write_line("\n✅ No security issues detected")?;
+        }
+    } else {
+        output.write_line("\n💡 Recommendation: Enable DNSSEC for enhanced security")?;
     }
 
     Ok(())
@@ -745,56 +744,48 @@ async fn perform_dnssec_zone_walking(
     ))?;
     output.write_line("")?;
 
-    match enumerator
+    let result = enumerator
         .dnssec_zone_walking_limited(domain, max_names)
-        .await
-    {
-        Ok(result) => {
-            output.write_line(&format!(
-                "🚶 DNSSEC Zone Walking Results for {}",
-                result.domain
-            ))?;
-            output.write_line(&"=".repeat(50))?;
+        .await?;
+    output.write_line(&format!(
+        "🚶 DNSSEC Zone Walking Results for {}",
+        result.domain
+    ))?;
+    output.write_line(&"=".repeat(50))?;
 
-            output.write_line(&format!(
-                "Enumeration Status: {}",
-                if result.enumeration_successful {
-                    "✅ Successful"
-                } else {
-                    "❌ Failed"
-                }
-            ))?;
-            output.write_line(&format!("Denial of existence: {}", result.denial_type))?;
-            if let Some(ns) = &result.nameserver {
-                output.write_line(&format!("Nameserver: {}", ns))?;
-            }
-            output.write_line(&format!("Stopped: {}", result.stop_reason))?;
-
-            if !result.nsec_chain.is_empty() {
-                output.write_line("\n🔗 NSEC Chain:")?;
-                for nsec in &result.nsec_chain {
-                    output.write_line(&format!("  {} → {}", nsec.owner, nsec.next_domain))?;
-                }
-            }
-
-            if !result.discovered_names.is_empty() {
-                output.write_line("\n🔍 Discovered Names:")?;
-                for name in &result.discovered_names {
-                    output.write_line(&format!("  • {}", name))?;
-                }
-            }
-
-            if result.enumeration_successful {
-                output.write_line(
-                    "\n💡 Zone walking successful - DNSSEC NSEC records can be enumerated",
-                )?;
-            } else {
-                output.write_line("\n💡 Zone walking not possible (see the reason above)")?;
-            }
+    output.write_line(&format!(
+        "Enumeration Status: {}",
+        if result.enumeration_successful {
+            "✅ Successful"
+        } else {
+            "❌ Failed"
         }
-        Err(e) => {
-            eprintln!("❌ DNSSEC zone walking failed: {}", e);
+    ))?;
+    output.write_line(&format!("Denial of existence: {}", result.denial_type))?;
+    if let Some(ns) = &result.nameserver {
+        output.write_line(&format!("Nameserver: {}", ns))?;
+    }
+    output.write_line(&format!("Stopped: {}", result.stop_reason))?;
+
+    if !result.nsec_chain.is_empty() {
+        output.write_line("\n🔗 NSEC Chain:")?;
+        for nsec in &result.nsec_chain {
+            output.write_line(&format!("  {} → {}", nsec.owner, nsec.next_domain))?;
         }
+    }
+
+    if !result.discovered_names.is_empty() {
+        output.write_line("\n🔍 Discovered Names:")?;
+        for name in &result.discovered_names {
+            output.write_line(&format!("  • {}", name))?;
+        }
+    }
+
+    if result.enumeration_successful {
+        output
+            .write_line("\n💡 Zone walking successful - DNSSEC NSEC records can be enumerated")?;
+    } else {
+        output.write_line("\n💡 Zone walking not possible (see the reason above)")?;
     }
 
     Ok(())
@@ -817,88 +808,79 @@ async fn perform_wildcard_analysis(
     ))?;
     output.write_line("")?;
 
-    match enumerator.wildcard_analysis(domain).await {
-        Ok(analysis) => {
-            output.write_line(&format!(
-                "🎭 Wildcard Analysis Results for {}",
-                analysis.domain
-            ))?;
-            output.write_line(&"=".repeat(50))?;
+    let analysis = enumerator.wildcard_analysis(domain).await?;
+    output.write_line(&format!(
+        "🎭 Wildcard Analysis Results for {}",
+        analysis.domain
+    ))?;
+    output.write_line(&"=".repeat(50))?;
 
-            output.write_line(&format!(
-                "Wildcard Status: {}",
-                if analysis.has_wildcard {
-                    "✅ Detected"
-                } else {
-                    "❌ Not Detected"
-                }
-            ))?;
-            output.write_line(&format!(
-                "Confidence Score: {:.1}%",
-                analysis.confidence_score * 100.0
-            ))?;
-
-            if !analysis.wildcard_ips.is_empty() {
-                output.write_line("\n🌐 Wildcard IP Addresses:")?;
-                for ip in &analysis.wildcard_ips {
-                    output.write_line(&format!("  • {}", ip))?;
-                }
-            }
-
-            if !analysis.wildcard_records.is_empty() {
-                output.write_line("\n📋 Sample Wildcard Records:")?;
-                for record in analysis.wildcard_records.iter().take(3) {
-                    output.write_line(&format!("  • {}", record.domain))?;
-                }
-                if analysis.wildcard_records.len() > 3 {
-                    output.write_line(&format!(
-                        "  ... and {} more test records",
-                        analysis.wildcard_records.len() - 3
-                    ))?;
-                }
-            }
-
-            if !analysis.bypass_attempts.is_empty() {
-                output.write_line("\n🛡️ Record types the wildcard does not answer:")?;
-                for attempt in &analysis.bypass_attempts {
-                    output.write_line(&format!(
-                        "  {} {}{}",
-                        if attempt.success { "✅" } else { "❌" },
-                        attempt.technique,
-                        attempt
-                            .response_ip
-                            .as_deref()
-                            .map(|r| format!(" (wildcard answers: {})", r))
-                            .unwrap_or_default()
-                    ))?;
-                }
-            }
-
-            // Provide recommendations
-            output.write_line("\n💡 Recommendations:")?;
-            if analysis.has_wildcard {
-                output.write_line(
-                    "  • Wildcard DNS is active - consider targeted subdomain enumeration",
-                )?;
-                if analysis.confidence_score > 0.8 {
-                    output.write_line(
-                        "  • High confidence wildcard detection - most subdomains will resolve",
-                    )?;
-                }
-                if analysis.bypass_attempts.iter().any(|a| a.success) {
-                    output.write_line(
-                        "  • Query candidates for the ✅ types above to tell real names from wildcard matches",
-                    )?;
-                }
-            } else {
-                output.write_line(
-                    "  • No wildcard DNS detected - standard enumeration should work well",
-                )?;
-            }
+    output.write_line(&format!(
+        "Wildcard Status: {}",
+        if analysis.has_wildcard {
+            "✅ Detected"
+        } else {
+            "❌ Not Detected"
         }
-        Err(e) => {
-            eprintln!("❌ Wildcard analysis failed: {}", e);
+    ))?;
+    output.write_line(&format!(
+        "Confidence Score: {:.1}%",
+        analysis.confidence_score * 100.0
+    ))?;
+
+    if !analysis.wildcard_ips.is_empty() {
+        output.write_line("\n🌐 Wildcard IP Addresses:")?;
+        for ip in &analysis.wildcard_ips {
+            output.write_line(&format!("  • {}", ip))?;
         }
+    }
+
+    if !analysis.wildcard_records.is_empty() {
+        output.write_line("\n📋 Sample Wildcard Records:")?;
+        for record in analysis.wildcard_records.iter().take(3) {
+            output.write_line(&format!("  • {}", record.domain))?;
+        }
+        if analysis.wildcard_records.len() > 3 {
+            output.write_line(&format!(
+                "  ... and {} more test records",
+                analysis.wildcard_records.len() - 3
+            ))?;
+        }
+    }
+
+    if !analysis.bypass_attempts.is_empty() {
+        output.write_line("\n🛡️ Record types the wildcard does not answer:")?;
+        for attempt in &analysis.bypass_attempts {
+            output.write_line(&format!(
+                "  {} {}{}",
+                if attempt.success { "✅" } else { "❌" },
+                attempt.technique,
+                attempt
+                    .response_ip
+                    .as_deref()
+                    .map(|r| format!(" (wildcard answers: {})", r))
+                    .unwrap_or_default()
+            ))?;
+        }
+    }
+
+    output.write_line("\n💡 Recommendations:")?;
+    if analysis.has_wildcard {
+        output
+            .write_line("  • Wildcard DNS is active - consider targeted subdomain enumeration")?;
+        if analysis.confidence_score > 0.8 {
+            output.write_line(
+                "  • High confidence wildcard detection - most subdomains will resolve",
+            )?;
+        }
+        if analysis.bypass_attempts.iter().any(|a| a.success) {
+            output.write_line(
+                "  • Query candidates for the ✅ types above to tell real names from wildcard matches",
+            )?;
+        }
+    } else {
+        output
+            .write_line("  • No wildcard DNS detected - standard enumeration should work well")?;
     }
 
     Ok(())
@@ -924,61 +906,48 @@ async fn perform_passive_dns_enumeration(
     )?;
     output.write_line("")?;
 
-    match enumerator.passive_dns_enumeration(domain).await {
-        Ok(result) => {
-            output.write_line(&format!("📚 Passive DNS Results for {}", result.domain))?;
-            output.write_line(&"=".repeat(50))?;
+    let result = enumerator.passive_dns_enumeration(domain).await?;
+    output.write_line(&format!("📚 Passive DNS Results for {}", result.domain))?;
+    output.write_line(&"=".repeat(50))?;
 
-            if let Some(last_seen) = result.last_seen {
-                output.write_line(&format!(
-                    "Last Seen: {}",
-                    last_seen.format("%Y-%m-%d %H:%M:%S UTC")
-                ))?;
-            }
+    if let Some(last_seen) = result.last_seen {
+        output.write_line(&format!(
+            "Last Seen: {}",
+            last_seen.format("%Y-%m-%d %H:%M:%S UTC")
+        ))?;
+    }
 
-            if !result.subdomains.is_empty() {
-                output.write_line("\n🔍 Discovered Subdomains:")?;
-                for subdomain in &result.subdomains {
-                    output.write_line(&format!(
-                        "  • {} ({}) - First: {}, Last: {}",
-                        subdomain.name,
-                        subdomain.record_type,
-                        subdomain.first_seen.format("%Y-%m-%d"),
-                        subdomain.last_seen.format("%Y-%m-%d")
-                    ))?;
-                }
-            } else {
-                output.write_line("\n❌ No subdomains discovered")?;
-            }
-
-            if !result.historical_ips.is_empty() {
-                output.write_line("\n🏠 Historical IP Addresses:")?;
-                for historical_ip in &result.historical_ips {
-                    output.write_line(&format!(
-                        "  • {} - First: {}, Last: {}",
-                        historical_ip.ip,
-                        historical_ip.first_seen.format("%Y-%m-%d"),
-                        historical_ip.last_seen.format("%Y-%m-%d")
-                    ))?;
-                }
-            }
-
-            if !result.data_sources.is_empty() {
-                output.write_line("\n📊 Data Sources:")?;
-                for source in &result.data_sources {
-                    output.write_line(&format!("  • {}", source))?;
-                }
-            }
-
-            if !result.source_errors.is_empty() {
-                output.write_line("\n⚠️  Failed sources:")?;
-                for error in &result.source_errors {
-                    output.write_line(&format!("  • {}", error))?;
-                }
-            }
+    if !result.subdomains.is_empty() {
+        output.write_line("\n🔍 Discovered Subdomains:")?;
+        for subdomain in &result.subdomains {
+            let first = subdomain
+                .first_seen
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let last = subdomain
+                .last_seen
+                .map(|d| d.format("%Y-%m-%d").to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            output.write_line(&format!(
+                "  • {} ({}) - First: {}, Last: {}",
+                subdomain.name, subdomain.record_type, first, last
+            ))?;
         }
-        Err(e) => {
-            eprintln!("❌ Passive DNS enumeration failed: {}", e);
+    } else {
+        output.write_line("\n❌ No subdomains discovered")?;
+    }
+
+    if !result.data_sources.is_empty() {
+        output.write_line("\n📊 Data Sources:")?;
+        for source in &result.data_sources {
+            output.write_line(&format!("  • {}", source))?;
+        }
+    }
+
+    if !result.source_errors.is_empty() {
+        output.write_line("\n⚠️  Failed sources:")?;
+        for error in &result.source_errors {
+            output.write_line(&format!("  • {}", error))?;
         }
     }
 
@@ -1077,7 +1046,8 @@ async fn perform_asn_enumeration(
             eprintln!("❌ ASN enumeration failed: {}", e);
             eprintln!("\n💡 Troubleshooting:");
             eprintln!("  • Ensure ASN format is correct (e.g., AS15169 or 15169)");
-            eprintln!("  • For online ASN enumeration, internet connectivity to BGPView/IPInfo APIs is required");
+            eprintln!("  • For online ASN enumeration, internet connectivity to RIPEstat/BGPView APIs is required");
+            return Err(e.into());
         }
     }
 

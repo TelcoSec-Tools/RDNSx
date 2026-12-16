@@ -117,10 +117,10 @@ impl RecordType {
             RecordType::Soa => HRecordType::SOA,
             RecordType::Ptr => HRecordType::PTR,
             RecordType::Srv => HRecordType::SRV,
-            // RecordType::Afsdb => HRecordType::AFSDB,
+            RecordType::Afsdb => HRecordType::Unknown(18),
             RecordType::Caa => HRecordType::CAA,
-            // RecordType::Cert => HRecordType::CERT,
-            RecordType::Dname => HRecordType::Unknown(39),
+            RecordType::Cert => HRecordType::CERT,
+            RecordType::Dname => HRecordType::DNAME,
             RecordType::Dnskey => HRecordType::DNSKEY,
             RecordType::Ds => HRecordType::DS,
             RecordType::Hinfo => HRecordType::HINFO,
@@ -135,8 +135,6 @@ impl RecordType {
             RecordType::Sshfp => HRecordType::SSHFP,
             RecordType::Svcb => HRecordType::SVCB,
             RecordType::Tlsa => HRecordType::TLSA,
-            RecordType::Afsdb => HRecordType::Unknown(18),
-            RecordType::Cert => HRecordType::Unknown(37),
             RecordType::Uri => HRecordType::Unknown(256),
         }
     }
@@ -173,6 +171,47 @@ impl std::fmt::Display for RecordType {
             RecordType::Svcb => write!(f, "SVCB"),
             RecordType::Tlsa => write!(f, "TLSA"),
             RecordType::Uri => write!(f, "URI"),
+        }
+    }
+}
+
+impl std::str::FromStr for RecordType {
+    type Err = crate::error::DnsxError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "A" => Ok(RecordType::A),
+            "AAAA" => Ok(RecordType::Aaaa),
+            "CNAME" => Ok(RecordType::Cname),
+            "MX" => Ok(RecordType::Mx),
+            "TXT" => Ok(RecordType::Txt),
+            "NS" => Ok(RecordType::Ns),
+            "SOA" => Ok(RecordType::Soa),
+            "PTR" => Ok(RecordType::Ptr),
+            "SRV" => Ok(RecordType::Srv),
+            "AFSDB" => Ok(RecordType::Afsdb),
+            "CAA" => Ok(RecordType::Caa),
+            "CERT" => Ok(RecordType::Cert),
+            "DNAME" => Ok(RecordType::Dname),
+            "DNSKEY" => Ok(RecordType::Dnskey),
+            "DS" => Ok(RecordType::Ds),
+            "HINFO" => Ok(RecordType::Hinfo),
+            "HTTPS" => Ok(RecordType::Https),
+            "KEY" => Ok(RecordType::Key),
+            "LOC" => Ok(RecordType::Loc),
+            "NAPTR" => Ok(RecordType::Naptr),
+            "NSEC" => Ok(RecordType::Nsec),
+            "NSEC3" => Ok(RecordType::Nsec3),
+            "OPT" => Ok(RecordType::Opt),
+            "RRSIG" => Ok(RecordType::Rrsig),
+            "SSHFP" => Ok(RecordType::Sshfp),
+            "SVCB" => Ok(RecordType::Svcb),
+            "TLSA" => Ok(RecordType::Tlsa),
+            "URI" => Ok(RecordType::Uri),
+            _ => Err(crate::error::DnsxError::invalid_input(format!(
+                "Unsupported record type: {}",
+                s.trim()
+            ))),
         }
     }
 }

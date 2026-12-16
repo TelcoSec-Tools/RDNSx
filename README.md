@@ -15,7 +15,7 @@
 
 ---
 
-RDNSx resolves, enumerates and analyses DNS at scale. It combines a high-concurrency resolver with research techniques that usually need several separate tools: zone transfer checks, DNSSEC analysis and NSEC zone walking, email-authentication audits, CDN and origin attribution, wildcard-aware subdomain bruteforcing, ASN-driven reverse DNS and direct server fingerprinting.
+RDNSx resolves, enumerates and analyses DNS at scale. It combines a high-concurrency resolver with research techniques that usually need several separate tools: 3GPP mobile core and telecom discovery (TS 23.003 PLMN, TS 29.303 S-NAPTR, RFC 6116 ENUM), zone transfer checks, DNSSEC analysis and NSEC zone walking, email-authentication audits, CDN and origin attribution, wildcard-aware subdomain bruteforcing, ASN-driven reverse DNS and direct server fingerprinting.
 
 It ships as a single CLI (`rdnsx`) and as an embeddable library (`rdnsx-core`), and is maintained by [TelcoSec](https://github.com/TelcoSec-Tools) for telecom and DNS security research.
 
@@ -27,6 +27,7 @@ It ships as a single CLI (`rdnsx`) and as an embeddable library (`rdnsx-core`), 
 - [Installation](#installation)
 - [Quick start](#quick-start)
 - [Commands](#commands)
+- [3GPP and telecom discovery](#3gpp-and-telecom-discovery)
 - [Enumeration techniques](#enumeration-techniques)
 - [Output and exit codes](#output-and-exit-codes)
 - [Configuration](#configuration)
@@ -43,6 +44,7 @@ It ships as a single CLI (`rdnsx`) and as an embeddable library (`rdnsx-core`), 
 
 | Area | What RDNSx does |
 |------|-----------------|
+| Telecom (3GPP) | 3GPP TS 23.003 PLMN (`MCC`/`MNC`) FQDN synthesis and probing (`epdg`, `n3iwf`, `tngf`, `sepp`, `5gc`, `epc`, `ims`, `apn`/`dnn`, `tac`, `lac`/`rac`), TS 29.303 multi-hop `S-NAPTR` resolution with `x-3gpp-*` node/interface decoding, and RFC 6116 E.164 `ENUM` lookups |
 | Resolution | Async queries over UDP with TCP fallback, round-robin across resolvers, failover on SERVFAIL/REFUSED/timeouts, real response codes (NXDOMAIN, NODATA, SERVFAIL...), optional fixed queries-per-second rate limit and response cache |
 | Scale | Input is read lazily and results are written as each name completes, so large lists don't need to fit in memory |
 | Subdomains | Wordlist bruteforcing with `FUZZ` placeholders, and wildcard filtering for A, AAAA and CNAME wildcards |
@@ -115,6 +117,9 @@ rdnsx bruteforce -d example.com -w wordlist.txt
 rdnsx ptr 192.0.2.0/24
 rdnsx ptr AS64500
 
+# Probe public 3GPP services (VoWiFi ePDG, 5G N3IWF/SEPP, BSF, RCS, VoLTE XCAP) for a PLMN
+rdnsx 3gpp --plmn 234-15 --public-only
+
 # Run every enumeration technique against a domain
 rdnsx enumerate -t comprehensive --target example.com
 ```
@@ -126,7 +131,8 @@ rdnsx enumerate -t comprehensive --target example.com
 | `query` | Resolve names from arguments, `--list <file>` or stdin, for any [supported record type](#supported-record-types) (`-t TYPE`, repeatable, or flags such as `--mx`) |
 | `bruteforce` | Generate candidates from a wordlist (`-w file`, `-w a,b,c` or `-w -` for stdin); `--placeholder` positions the word, as in `FUZZ.dev.example.com` |
 | `ptr` | PTR lookups for an IP, a CIDR range (capped at 10,000 addresses) or an ASN (capped at 1,000 addresses per prefix) |
-| `enumerate` | The research techniques below (`-t <technique> --target <domain, server or ASN>`) |
+| `3gpp` | 3GPP TS 23.003 PLMN discovery, TS 29.303 S-NAPTR chain resolution and RFC 6116 E.164 ENUM lookups (alias: `threegpp`) |
+| `enumerate` | The research techniques below (`-t <technique> --target <domain, server, PLMN or ASN>`) |
 
 Options that apply to every command:
 
@@ -146,6 +152,27 @@ Useful `query` options: `--resp-only` (values only), `-w, --wildcard-domain <DOM
 
 Run `rdnsx <command> --help` for the full list.
 
+## 3GPP and telecom discovery
+
+`rdnsx 3gpp` implements 3GPP TS 23.003 mobile network FQDN synthesis, TS 29.303 Straightforward-NAPTR (`S-NAPTR`) multi-hop service selection, and RFC 6116 E.164 `ENUM` number routing lookups:
+
+```bash
+# Publicly reachable 3GPP endpoints (.pub.3gppnetwork.org: VoWiFi ePDG, N3IWF/TNGF/SEPP, BSF, RCS, XCAP)
+rdnsx 3gpp --plmn 234-15 --public-only
+
+# Full PLMN scan (EPC, 5GC SBA NFs, IMS, APNs/DNNs, custom TACs/LACs) via an operator or GRX/IPX resolver
+rdnsx -r 10.0.0.53 3gpp --mcc 234 --mnc 15 --apn internet,ims,iot --tac 0x0001,0x1a2b
+
+# Resolve a TS 29.303 S-NAPTR chain (NAPTR -> SRV -> A/AAAA) and decode x-3gpp-* node/interface tags
+rdnsx -r 10.0.0.53 3gpp --snaptr tac-lb01.tac-hb00.tac.epc.mnc015.mcc234.3gppnetwork.org
+
+# E.164 ENUM number lookup (e164.arpa or a custom private IPX ENUM root zone)
+rdnsx 3gpp --enum "+447700900123" --enum-zone e164.arpa
+
+# Generate TS 23.003 FQDNs offline (plain list or --json) without sending DNS packets
+rdnsx 3gpp --plmn 310-260 --tac 0x0001 --generate-only
+```
+
 ## Enumeration techniques
 
 ```bash
@@ -164,7 +191,8 @@ rdnsx enumerate -t <technique> --target <target> [options]
 | `server-fingerprint` | Queries servers directly (`--fingerprint-servers`, or the zone's nameservers) for identity banners, open recursion, EDNS, DNSSEC and TCP |
 | `ipv6-enumeration` | IPv4 and IPv6 addresses and the dual-stack status of a name |
 | `asn-enumeration` | Announced IPv4 and IPv6 prefixes and the holder of an ASN (`--target AS15169` or `15169`) |
-| `comprehensive` | All of the above for one domain |
+| `3gpp` | 3GPP TS 23.003 PLMN mobile core and public access realms (`--target 234-15` or `mnc015.mcc234.3gppnetwork.org`), including S-NAPTR endpoint resolution |
+| `comprehensive` | All domain techniques above for one domain |
 
 Enumeration options: `--nameservers` (recursive resolvers for this run), `--axfr-servers`, `--fingerprint-servers`, `--max-names`, `--concurrent` (defaults to `--threads`) and `--no-asn-lookup`.
 
@@ -285,7 +313,7 @@ The country returned by Team Cymru is the RIR registration country of the prefix
 | DNSSEC | DNSKEY, DS, RRSIG, NSEC, NSEC3, KEY |
 | Other | HINFO, LOC |
 
-LOC and URI answers are decoded. AFSDB, CERT and DNAME answers are printed in the RFC 3597 generic format. RRSIG and NSEC answers depend on your resolver, so use `enumerate` for DNSSEC work, which queries authoritative servers directly.
+LOC, URI, CERT, KEY, DNAME and AFSDB answers are decoded natively from wire format; unrecognised RR types fall back to the RFC 3597 generic format. RRSIG and NSEC answers depend on your resolver, so use `enumerate` for DNSSEC work, which queries authoritative servers directly.
 
 ## Development
 

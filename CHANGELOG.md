@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- 3GPP and telecom DNS discovery (`rdnsx 3gpp` / `rdnsx enumerate -t 3gpp` and `rdnsx_core::threegpp`): TS 23.003 PLMN (`MCC`/`MNC`) FQDN builders (`epdg`, `n3iwf`, `tngf`, `sepp`, `bsf`, `xcap`, `config.rcs`, `5gc` SBA NFs, `epc`, `ims`, `apn`/`dnn`, `tac`, `lac`/`rac`), TS 29.303 multi-hop `S-NAPTR` chain resolution (`NAPTR` -> `SRV` -> `A`/`AAAA`) with `x-3gpp-*` node/interface decoding, offline `--generate-only` mode, and RFC 6116 E.164 `ENUM` lookups
+- Global `--timeout`, `-r/--resolvers`, `--rate-limit` and `--threads` options
+- `RDNSX_*` environment variable overrides, including exporter credentials
+- Cargo features for each exporter, so the library builds without database clients
+- Offline tests against an in-process mock DNS server; network tests are `#[ignore]` and run in CI with `--include-ignored`
+- `Cargo.lock` is committed and builds use `--locked`
+
 ### Fixed
+- Cassandra exporter validates CQL keyspace/table identifiers, includes `value` in the primary clustering key so multi-record RRsets are not overwritten, bounds worker channels, and prepares statements concurrently; Elasticsearch bulk export checks per-item errors
+- `DnsRecord` supports lossless JSON round-trip deserialization across all `RecordValue` variants, and `DNSKEY`, `KEY`, `CERT`, `DS`, `SSHFP` and `TLSA` print full Base64/hex cryptographic payloads instead of byte lengths
+- `CERT`, `KEY`, `DNAME` and `AFSDB` answers are decoded natively in addition to `LOC` and `URI`; `DnsCache` normalises domain case and trailing dots; AXFR verifies response transaction IDs and enforces a record cap; DNSSEC validation reuses cached validating resolvers with failover and rate limiting
 - CDN detection reports a CDN only on direct evidence (CNAME suffix, CDN edge AS, published edge ranges); cloud hosting alone no longer counts, and the TTL and resolver-timing signals are gone
 - The built-in provider IP table (which had wrong and overlapping ranges) is replaced by Cloudflare's and Fastly's published ranges, used only when the live ASN lookup is unavailable
 - CNAME provider matching uses whole-label suffixes (S3, `googlehosted.com` and `azurewebsites.net` are no longer called CDNs)
@@ -45,6 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Global `--timeout`, `-r/--resolvers`, `--rate-limit` and `--threads` options
+- `RDNSX_*` environment variable overrides, including exporter credentials
+- Cargo features for each exporter, so the library builds without database clients
+- Offline tests against an in-process mock DNS server; network tests are `#[ignore]` and run in CI with `--include-ignored`
+- `Cargo.lock` is committed and builds use `--locked`
+
+### Fixed
+- Cassandra exporter validates CQL keyspace/table identifiers, includes `value` in the primary clustering key so multi-record RRsets are not overwritten, bounds worker channels, and prepares statements concurrently; Elasticsearch bulk export checks per-item errors
+- `DnsRecord` supports lossless JSON round-trip deserialization across all `RecordValue` variants, and `DNSKEY`, `KEY`, `CERT`, `DS`, `SSHFP` and `TLSA` print full Base64/hex cryptographic payloads instead of byte lengths
+- `CERT`, `KEY`, `DNAME` and `AFSDB` answers are decoded natively in addition to `LOC` and `URI`; `DnsCache` normalises domain case and trailing dots; AXFR verifies response transaction IDs and enforces a record cap; DNSSEC validation reuses cached validating resolvers with failover and rate limiting
 - `RDNSX_*` environment variable overrides, including exporter credentials
 - Cargo features for each exporter, so the library builds without database clients
 - Offline tests against an in-process mock DNS server; network tests are `#[ignore]` and run in CI with `--include-ignored`

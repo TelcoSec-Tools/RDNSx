@@ -74,16 +74,17 @@ fn norm(name: &str) -> String {
 impl WildcardFilter {
     /// Create a new wildcard filter.
     ///
-    /// `probes` is the number of random names resolved per zone level (clamped to
-    /// 2..=5). More probes catch more of a wildcard's rotating IP pool.
+    /// `probes` is the number of random names resolved per zone level (`0` uses default `3`,
+    /// otherwise clamped to `2..=10`). More probes catch more of a wildcard's rotating IP pool.
     pub fn new(
         base_domain: Option<String>,
         resolver_pool: Arc<ResolverPool>,
         probes: usize,
     ) -> Self {
+        let probes = if probes == 0 { 3 } else { probes.clamp(2, 10) };
         Self {
             patterns: Arc::new(DashMap::new()),
-            probes: probes.clamp(2, 5),
+            probes,
             base_domain,
             resolver_pool,
             analysis_cache: Arc::new(DashMap::new()),
@@ -106,46 +107,62 @@ impl WildcardFilter {
             confidence_score: 0.0,
         };
 
-        // Resolve several random subdomains. A wildcard answers all of them; wildcards
-        // backed by round-robin pools may return a different subset of IPs each time.
-        const PROBES: usize = 5;
+        // Resolve random subdomains using real record TTLs and measured query durations
+        let probes = self.probes;
         let mut probe_ips: Vec<std::collections::BTreeSet<String>> = Vec::new();
-        for _ in 0..PROBES {
+        for _ in 0..probes {
             let test_domain = Self::random_subdomain(domain);
-            if let Ok((lookup, _)) = self.resolver_pool.query(&test_domain, RecordType::A).await {
-                let mut ips = std::collections::BTreeSet::new();
-                for rdata in lookup.iter() {
-                    if let hickory_resolver::proto::rr::RData::A(ip) = rdata {
-                        ips.insert(ip.to_string());
-
-                        // Store the wildcard record
-                        let record = DnsRecord {
-                            domain: test_domain.clone(),
-                            record_type: crate::types::RecordType::A,
-                            value: crate::types::RecordValue::Ip(std::net::IpAddr::V4(ip.0)),
-                            ttl: 300,
-                            response_code: crate::types::ResponseCode::NoError,
-                            resolver: "".to_string(),
-                            timestamp: std::time::SystemTime::now(),
-                            query_time_ms: 0.0,
-                        };
-                        analysis.wildcard_records.push(record);
+            let mut ips = std::collections::BTreeSet::new();
+            for rtype in [RecordType::A, RecordType::Aaaa] {
+                let probe_start = std::time::Instant::now();
+                if let Ok((lookup, resolver)) = self.resolver_pool.query(&test_domain, rtype).await
+                {
+                    let elapsed_ms = probe_start.elapsed().as_secs_f64() * 1000.0;
+                    for record in lookup.answers() {
+                        match &record.data {
+                            hickory_resolver::proto::rr::RData::A(ip) => {
+                                ips.insert(ip.to_string());
+                                analysis.wildcard_records.push(DnsRecord::new(
+                                    test_domain.clone(),
+                                    crate::types::RecordType::A,
+                                    crate::types::RecordValue::Ip(std::net::IpAddr::V4(ip.0)),
+                                    record.ttl,
+                                    crate::types::ResponseCode::NoError,
+                                    resolver.clone(),
+                                    elapsed_ms,
+                                ));
+                            }
+                            hickory_resolver::proto::rr::RData::AAAA(ip) => {
+                                ips.insert(ip.to_string());
+                                analysis.wildcard_records.push(DnsRecord::new(
+                                    test_domain.clone(),
+                                    crate::types::RecordType::Aaaa,
+                                    crate::types::RecordValue::Ip(std::net::IpAddr::V6(ip.0)),
+                                    record.ttl,
+                                    crate::types::ResponseCode::NoError,
+                                    resolver.clone(),
+                                    elapsed_ms,
+                                ));
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                if !ips.is_empty() {
-                    probe_ips.push(ips);
-                }
+            }
+            if !ips.is_empty() {
+                probe_ips.push(ips);
             }
         }
 
-        // Most random names resolving is a wildcard; identical answers raise confidence
-        if probe_ips.len() >= 3 {
+        // Majority of random names resolving indicates a wildcard; identical answers raise confidence
+        let majority = (probes / 2) + 1;
+        if probe_ips.len() >= majority {
             let all_same = probe_ips.iter().all(|ips| ips == &probe_ips[0]);
             let union: std::collections::BTreeSet<String> =
                 probe_ips.iter().flatten().cloned().collect();
             analysis.has_wildcard = true;
             analysis.wildcard_ips.extend(union);
-            analysis.confidence_score = match (all_same, probe_ips.len() == PROBES) {
+            analysis.confidence_score = match (all_same, probe_ips.len() == probes) {
                 (true, true) => 0.95,
                 (true, false) | (false, true) => 0.8,
                 (false, false) => 0.6,

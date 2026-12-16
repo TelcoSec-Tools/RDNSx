@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use hickory_resolver::proto::dnssec::rdata::{DNSSECRData, NSEC};
 use hickory_resolver::proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
-use hickory_resolver::proto::rr::rdata::{A, CNAME, NS, SOA, TXT};
+use hickory_resolver::proto::rr::rdata::{A, CNAME, NAPTR, NS, SOA, SRV, TXT};
 use hickory_resolver::proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -104,6 +104,41 @@ impl MockZone {
             name(owner),
             300,
             RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(next, types))),
+        ));
+        self
+    }
+
+    pub fn srv(mut self, owner: &str, priority: u16, weight: u16, port: u16, target: &str) -> Self {
+        self.records.push(Record::from_rdata(
+            name(owner),
+            300,
+            RData::SRV(SRV::new(priority, weight, port, name(target))),
+        ));
+        self
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn naptr(
+        mut self,
+        owner: &str,
+        order: u16,
+        preference: u16,
+        flags: &str,
+        services: &str,
+        regexp: &str,
+        replacement: &str,
+    ) -> Self {
+        self.records.push(Record::from_rdata(
+            name(owner),
+            300,
+            RData::NAPTR(NAPTR::new(
+                order,
+                preference,
+                flags.as_bytes().to_vec().into_boxed_slice(),
+                services.as_bytes().to_vec().into_boxed_slice(),
+                regexp.as_bytes().to_vec().into_boxed_slice(),
+                name(replacement),
+            )),
         ));
         self
     }

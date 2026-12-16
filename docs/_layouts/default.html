@@ -140,13 +140,10 @@
           "price": "{{ site.software.offers.price }}",
           "priceCurrency": "{{ site.software.offers.price_currency }}"
         },
-        "aggregateRating": {
-          "@type": "AggregateRating",
-          "ratingValue": "{{ site.software.aggregate_rating.rating_value }}",
-          "reviewCount": "{{ site.software.aggregate_rating.review_count }}"
-        },
         "featureList": [
           "DNS Record Enumeration",
+          "3GPP TS 23.003 & S-NAPTR Mobile Core Discovery",
+          "E.164 ENUM Resolution",
           "ASN Information Lookup",
           "Reverse DNS (PTR) Queries",
           "Subdomain Bruteforce",
@@ -159,9 +156,8 @@
           "Docker Containerization"
         ],
         "applicationSubCategory": "Security Tools",
-        "fileSize": "50MB",
         "downloadUrl": "https://github.com/TelcoSec-Tools/RDNSx/releases",
-        "softwareRequirements": "Rust 1.70+",
+        "softwareRequirements": "Rust 1.94+",
         "softwareHelp": {
           "@type": "CreativeWork",
           "url": "{{ site.url }}/guide/quick-start"

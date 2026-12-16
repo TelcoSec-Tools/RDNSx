@@ -43,33 +43,35 @@ pub fn parse_ip_range(range_spec: &str) -> Result<ipnetwork::IpNetwork> {
         .map_err(|_| DnsxError::InvalidInput(format!("Invalid IP range: {}", range_spec)))
 }
 
-/// Reverse IP address for PTR queries
-pub fn reverse_ip(ip: &str) -> Result<String> {
-    use std::net::IpAddr;
+/// Format an IPv6 address into dot-separated reversed hex nibbles (without suffix)
+pub fn ipv6_reverse_nibbles(ipv6: &std::net::Ipv6Addr) -> String {
+    ipv6.octets()
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0x0f])
+        .rev()
+        .map(|n| format!("{:x}", n))
+        .collect::<Vec<_>>()
+        .join(".")
+}
 
-    match ip.parse::<IpAddr>()? {
-        IpAddr::V4(ipv4) => {
+/// Reverse a parsed `IpAddr` for PTR queries
+pub fn reverse_ip_addr(ip: &std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(ipv4) => {
             let octets = ipv4.octets();
-            Ok(format!(
+            format!(
                 "{}.{}.{}.{}.in-addr.arpa",
                 octets[3], octets[2], octets[1], octets[0]
-            ))
+            )
         }
-        IpAddr::V6(ipv6) => {
-            let segments = ipv6.segments();
-            let mut reversed = String::new();
-
-            for segment in segments.iter().rev() {
-                let hex = format!("{:04x}", segment);
-                for ch in hex.chars().rev() {
-                    reversed.push(ch);
-                    reversed.push('.');
-                }
-            }
-            reversed.push_str("ip6.arpa");
-            Ok(reversed)
-        }
+        std::net::IpAddr::V6(ipv6) => format!("{}.ip6.arpa", ipv6_reverse_nibbles(ipv6)),
     }
+}
+
+/// Reverse IP address string for PTR queries
+pub fn reverse_ip(ip: &str) -> Result<String> {
+    let parsed = ip.parse::<std::net::IpAddr>()?;
+    Ok(reverse_ip_addr(&parsed))
 }
 
 #[cfg(test)]

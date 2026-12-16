@@ -37,6 +37,9 @@ pub struct ZoneTransferResult {
     pub records: Vec<DnsRecord>,
 }
 
+/// Default maximum number of records accepted from a single AXFR transfer
+pub const DEFAULT_MAX_AXFR_RECORDS: usize = 100_000;
+
 /// One AXFR attempt
 struct AxfrOutcome {
     records: Vec<DnsRecord>,
@@ -47,12 +50,22 @@ struct AxfrOutcome {
 /// Zone transfer enumeration functionality
 pub struct ZoneTransferEnumerator {
     resolver_pool: Arc<ResolverPool>,
+    max_records: usize,
 }
 
 impl ZoneTransferEnumerator {
     /// Create a new zone transfer enumerator
     pub fn new(resolver_pool: Arc<ResolverPool>) -> Self {
-        Self { resolver_pool }
+        Self {
+            resolver_pool,
+            max_records: DEFAULT_MAX_AXFR_RECORDS,
+        }
+    }
+
+    /// Set the maximum number of records accepted from an AXFR stream
+    pub fn with_max_records(mut self, max_records: usize) -> Self {
+        self.max_records = max_records.max(1);
+        self
     }
 
     /// Attempt DNS zone transfer (AXFR).
@@ -146,23 +159,27 @@ impl ZoneTransferEnumerator {
         addr: SocketAddr,
     ) -> Result<AxfrOutcome> {
         debug!("Connecting to {} for AXFR on {}", addr, domain);
+        self.resolver_pool.throttle().await;
 
-        let mut stream =
-            match timeout(std::time::Duration::from_secs(10), TcpStream::connect(addr)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    return Err(DnsxError::Other(format!(
-                        "TCP connection to {} failed: {}",
-                        addr, e
-                    )))
-                }
-                Err(_) => {
-                    return Err(DnsxError::Other(format!(
-                        "TCP connection to {} timed out",
-                        addr
-                    )))
-                }
-            };
+        let connect_timeout = self
+            .resolver_pool
+            .timeout()
+            .max(std::time::Duration::from_secs(2));
+        let mut stream = match timeout(connect_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                return Err(DnsxError::Other(format!(
+                    "TCP connection to {} failed: {}",
+                    addr, e
+                )))
+            }
+            Err(_) => {
+                return Err(DnsxError::Other(format!(
+                    "TCP connection to {} timed out",
+                    addr
+                )))
+            }
+        };
 
         let mut message = Message::new(rand::random(), MessageType::Query, OpCode::Query);
         message.metadata.recursion_desired = false;
@@ -269,6 +286,13 @@ impl ZoneTransferEnumerator {
             let response = Message::read(&mut decoder)
                 .map_err(|e| DnsxError::Other(format!("Failed to decode AXFR response: {}", e)))?;
 
+            if response.id != message.id {
+                return Err(DnsxError::Other(format!(
+                    "Mismatched AXFR response ID from {} (expected {}, got {})",
+                    addr, message.id, response.id
+                )));
+            }
+
             let rcode = response.response_code;
             if rcode != HResponseCode::NoError {
                 return Err(DnsxError::Other(format!(
@@ -309,6 +333,12 @@ impl ZoneTransferEnumerator {
                             0.0,
                         );
                         all_records.push(dns_rec);
+                        if all_records.len() > self.max_records {
+                            return Err(DnsxError::Other(format!(
+                                "AXFR transfer from {} exceeded maximum record limit ({})",
+                                addr, self.max_records
+                            )));
+                        }
                     }
                 }
             }

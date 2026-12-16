@@ -1,14 +1,15 @@
 //! High-performance Cassandra exporter for DNS records
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::frame::Compression;
-use scylla::statement::batch::Batch;
 use scylla::statement::prepared::PreparedStatement;
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
@@ -17,6 +18,22 @@ use tracing::{debug, error, info, warn};
 use crate::error::{DnsxError, Result};
 use crate::export::Exporter;
 use crate::types::DnsRecord;
+
+/// Validate a Cassandra keyspace or table identifier to prevent CQL injection.
+pub fn validate_cql_identifier(kind: &str, name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let valid_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if name.is_empty() || name.len() > 48 || !valid_first || !valid_rest {
+        return Err(DnsxError::validation(format!(
+            "Invalid Cassandra {} identifier '{}': must match ^[a-zA-Z_][a-zA-Z0-9_]{{0,47}}$",
+            kind, name
+        )));
+    }
+    Ok(())
+}
 
 /// Performance metrics for Cassandra operations
 #[derive(Debug, Default, Clone)]
@@ -30,15 +47,17 @@ pub struct CassandraMetrics {
     pub retries: usize,
 }
 
-/// High-performance Cassandra exporter with batching and connection pooling
+/// High-performance Cassandra exporter with bounded backpressure and concurrent prepared writes
 pub struct CassandraExporter {
     /// Prepared statement cache
     #[allow(dead_code)]
     prepared_statements: Arc<Mutex<HashMap<String, PreparedStatement>>>,
-    /// Worker channels for concurrent processing
+    /// Worker tasks for concurrent processing
     workers: Arc<Mutex<Vec<JoinHandle<Result<()>>>>>,
-    /// Record sender channels
-    record_senders: Arc<Mutex<Vec<mpsc::UnboundedSender<DnsRecord>>>>,
+    /// Bounded record sender channels
+    record_senders: Arc<Mutex<Vec<mpsc::Sender<DnsRecord>>>>,
+    /// Round-robin worker selector
+    next_worker: AtomicUsize,
     /// Metrics for monitoring performance
     metrics: Arc<Mutex<CassandraMetrics>>,
     /// Configuration
@@ -106,29 +125,35 @@ impl CassandraExporter {
     }
 
     /// Create a new exporter with full configuration
-    pub async fn with_config(config: CassandraConfig) -> Result<Self> {
+    pub async fn with_config(mut config: CassandraConfig) -> Result<Self> {
+        validate_cql_identifier("keyspace", &config.keyspace)?;
+        validate_cql_identifier("table", &config.table)?;
+        config.batch_size = config.batch_size.max(1);
+        config.num_workers = config.num_workers.max(1);
+        config.retry_attempts = config.retry_attempts.max(1);
+
         info!(
             "Connecting to Cassandra cluster: {:?}",
             config.contact_points
         );
 
+        let pool_size = std::num::NonZeroUsize::new(config.connection_pool_size.max(1)).unwrap();
         let mut session_builder = SessionBuilder::new()
             .known_nodes(&config.contact_points)
+            .pool_size(scylla::client::PoolSize::PerHost(pool_size))
             .compression(Some(Compression::Lz4));
 
         if let (Some(user), Some(pass)) = (&config.username, &config.password) {
             session_builder = session_builder.user(user, pass);
         }
 
-        // Optimize connection settings for high performance
         let session = session_builder
             .connection_timeout(Duration::from_secs(30))
-            // .request_timeout(Some(Duration::from_secs(10))) // Temporarily disabled due to API compatibility
             .tcp_nodelay(config.tcp_nodelay)
             .keepalive_interval(config.keepalive_interval.unwrap_or(Duration::from_secs(60)))
             .build()
             .await
-            .map_err(|e| DnsxError::Other(format!("Failed to connect to Cassandra: {}", e)))?;
+            .map_err(|e| DnsxError::Export(format!("Failed to connect to Cassandra: {}", e)))?;
 
         let session = Arc::new(session);
 
@@ -141,15 +166,15 @@ impl CassandraExporter {
             config.keyspace, config.table
         );
 
-        // Start worker threads
         let mut workers = Vec::new();
         let mut record_senders = Vec::new();
 
         let prepared_statements = Arc::new(Mutex::new(HashMap::new()));
         let metrics = Arc::new(Mutex::new(CassandraMetrics::default()));
+        let channel_capacity = config.batch_size.max(64).saturating_mul(2);
 
         for worker_id in 0..config.num_workers {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(channel_capacity);
             record_senders.push(tx);
 
             let worker = Self::spawn_worker(
@@ -167,15 +192,16 @@ impl CassandraExporter {
             prepared_statements,
             workers: Arc::new(Mutex::new(workers)),
             record_senders: Arc::new(Mutex::new(record_senders)),
+            next_worker: AtomicUsize::new(0),
             metrics,
             config,
         })
     }
 
-    /// Spawn a worker thread for processing batches
+    /// Spawn a worker task for processing batches
     fn spawn_worker(
         worker_id: usize,
-        mut rx: mpsc::UnboundedReceiver<DnsRecord>,
+        mut rx: mpsc::Receiver<DnsRecord>,
         session: Arc<Session>,
         prepared_statements: Arc<Mutex<HashMap<String, PreparedStatement>>>,
         metrics: Arc<Mutex<CassandraMetrics>>,
@@ -202,7 +228,6 @@ impl CassandraExporter {
                 }
             }
 
-            // Process remaining records
             if !batch.is_empty() {
                 Self::process_batch(
                     &session,
@@ -220,7 +245,7 @@ impl CassandraExporter {
         })
     }
 
-    /// Process a batch of records with retries
+    /// Process a chunk of records with retries
     async fn process_batch(
         session: &Session,
         prepared_statements: &Arc<Mutex<HashMap<String, PreparedStatement>>>,
@@ -249,7 +274,7 @@ impl CassandraExporter {
                         "Worker {}: Successfully inserted {} records in {:.2}ms",
                         worker_id,
                         batch_size,
-                        elapsed.as_millis()
+                        elapsed.as_secs_f64() * 1000.0
                     );
                     return Ok(());
                 }
@@ -259,7 +284,7 @@ impl CassandraExporter {
 
                     if attempts < config.retry_attempts {
                         warn!(
-                            "Worker {}: Batch insert failed (attempt {}/{}), retrying in {:?}",
+                            "Worker {}: Chunk insert failed (attempt {}/{}), retrying in {:?}",
                             worker_id, attempts, config.retry_attempts, config.retry_delay
                         );
 
@@ -276,11 +301,11 @@ impl CassandraExporter {
         metrics_lock.errors += 1;
 
         Err(last_error.unwrap_or_else(|| {
-            DnsxError::Other("Batch insert failed after all retries".to_string())
+            DnsxError::Export("Chunk insert failed after all retries".to_string())
         }))
     }
 
-    /// Execute a batch insert operation
+    /// Execute concurrent prepared statement inserts across partitions (avoiding multi-partition logged batches)
     async fn execute_batch(
         session: &Session,
         prepared_statements: &Arc<Mutex<HashMap<String, PreparedStatement>>>,
@@ -290,8 +315,9 @@ impl CassandraExporter {
         if records.is_empty() {
             return Ok(());
         }
+        validate_cql_identifier("keyspace", &config.keyspace)?;
+        validate_cql_identifier("table", &config.table)?;
 
-        // Get or create prepared statement
         let stmt_key = format!("{}.{}", config.keyspace, config.table);
         let prepared = {
             let mut cache = prepared_statements.lock().await;
@@ -303,54 +329,58 @@ impl CassandraExporter {
                     config.keyspace, config.table
                 );
 
-                let stmt = session
-                    .prepare(cql)
-                    .await
-                    .map_err(|e| DnsxError::Other(format!("Failed to prepare statement: {}", e)))?;
+                let stmt = session.prepare(cql).await.map_err(|e| {
+                    DnsxError::Export(format!("Failed to prepare statement: {}", e))
+                })?;
 
                 cache.insert(stmt_key, stmt.clone());
                 stmt
             }
         };
 
-        // Use Cassandra batch operations for better performance
-        let mut batch = Batch::default();
-        let mut values = Vec::new();
-
+        let in_flight = (config.max_concurrent_batches.max(1) * 4).clamp(4, 128);
+        let mut rows = Vec::with_capacity(records.len());
         for record in records {
-            let record_type = record.record_type.to_string();
-            let response_code = record.response_code.to_string();
-            let value_str = record.value.to_string();
             let timestamp = record
                 .timestamp
                 .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| DnsxError::Other(format!("Invalid timestamp: {}", e)))?
+                .map_err(|e| DnsxError::Export(format!("Invalid timestamp: {}", e)))?
                 .as_millis() as i64;
-
-            batch.append_statement(prepared.clone());
-            values.push((
+            rows.push((
                 record.domain.clone(),
-                record_type,
-                value_str,
+                record.record_type.to_string(),
+                record.value.to_string(),
                 record.ttl as i32,
-                response_code,
+                record.response_code.to_string(),
                 record.resolver.clone(),
                 timestamp,
                 record.query_time_ms,
             ));
         }
 
-        // Execute batch
-        session
-            .batch(&batch, &values)
-            .await
-            .map_err(|e| DnsxError::Other(format!("Failed to execute batch: {}", e)))?;
+        stream::iter(rows)
+            .map(|values| {
+                let prepared = &prepared;
+                async move {
+                    session
+                        .execute_unpaged(prepared, values)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| {
+                            DnsxError::Export(format!("Failed to execute Cassandra insert: {}", e))
+                        })
+                }
+            })
+            .buffer_unordered(in_flight)
+            .try_collect::<Vec<()>>()
+            .await?;
 
         Ok(())
     }
 
     /// Create keyspace if it doesn't exist
     async fn create_keyspace(session: &Session, keyspace: &str) -> Result<()> {
+        validate_cql_identifier("keyspace", keyspace)?;
         let cql = format!(
             "CREATE KEYSPACE IF NOT EXISTS {} WITH REPLICATION = {{
                 'class': 'SimpleStrategy',
@@ -362,15 +392,18 @@ impl CassandraExporter {
         session
             .query_unpaged(cql, &[])
             .await
-            .map_err(|e| DnsxError::Other(format!("Failed to create keyspace: {}", e)))?;
-        // Note: await_all_pages is not needed for DDL operations
+            .map_err(|e| DnsxError::Export(format!("Failed to create keyspace: {}", e)))?;
 
         debug!("Keyspace '{}' created or already exists", keyspace);
         Ok(())
     }
 
-    /// Create optimized table for high-performance workloads
+    /// Create optimized table for high-performance workloads.
+    /// Includes `value` in the clustering key so multi-record RRsets resolved in the
+    /// same millisecond do not overwrite one another.
     async fn create_optimized_table(session: &Session, keyspace: &str, table: &str) -> Result<()> {
+        validate_cql_identifier("keyspace", keyspace)?;
+        validate_cql_identifier("table", table)?;
         let cql = format!(
             r#"
             CREATE TABLE IF NOT EXISTS {}.{} (
@@ -382,8 +415,8 @@ impl CassandraExporter {
                 resolver text,
                 timestamp timestamp,
                 query_time_ms double,
-                PRIMARY KEY ((domain, record_type), timestamp)
-            ) WITH CLUSTERING ORDER BY (timestamp DESC)
+                PRIMARY KEY ((domain, record_type), timestamp, value)
+            ) WITH CLUSTERING ORDER BY (timestamp DESC, value ASC)
             AND compaction = {{
                 'class': 'TimeWindowCompactionStrategy',
                 'compaction_window_unit': 'DAYS',
@@ -405,7 +438,7 @@ impl CassandraExporter {
         session
             .query_unpaged(cql, &[])
             .await
-            .map_err(|e| DnsxError::Other(format!("Failed to create optimized table: {}", e)))?;
+            .map_err(|e| DnsxError::Export(format!("Failed to create optimized table: {}", e)))?;
 
         debug!(
             "Optimized table '{}.{}' created or already exists",
@@ -460,49 +493,59 @@ impl Exporter for CassandraExporter {
     }
 
     async fn export(&self, record: DnsRecord) -> Result<()> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT_WORKER: AtomicUsize = AtomicUsize::new(0);
+        let sender = {
+            let senders = self.record_senders.lock().await;
+            if senders.is_empty() {
+                return Err(DnsxError::Export(
+                    "Cassandra exporter has already been flushed".to_string(),
+                ));
+            }
+            let worker_index = self.next_worker.fetch_add(1, Ordering::Relaxed) % senders.len();
+            senders[worker_index].clone()
+        };
 
-        let senders = self.record_senders.lock().await;
-        if senders.is_empty() {
-            return Err(DnsxError::Other(
-                "Cassandra exporter has already been flushed".to_string(),
-            ));
-        }
-
-        let worker_index = NEXT_WORKER.fetch_add(1, Ordering::Relaxed) % senders.len();
-        senders[worker_index]
+        sender
             .send(record)
-            .map_err(|e| DnsxError::Other(format!("Failed to send record to worker: {}", e)))?;
+            .await
+            .map_err(|e| DnsxError::Export(format!("Failed to send record to worker: {}", e)))?;
 
         Ok(())
     }
 
     async fn flush(&self) -> Result<()> {
-        // Clear all sender channels so the channels close and workers finish rx.recv().await
+        // Drop all senders so workers finish draining their channels
         {
             let mut senders = self.record_senders.lock().await;
             senders.clear();
         }
 
-        // Wait for all workers to complete
         let handles = {
             let mut workers = self.workers.lock().await;
             std::mem::take(&mut *workers)
         };
 
+        let mut first_error: Option<DnsxError> = None;
         for (i, handle) in handles.into_iter().enumerate() {
             match handle.await {
                 Ok(Ok(())) => debug!("Worker {} completed successfully", i),
                 Ok(Err(e)) => {
                     error!("Worker {} failed: {}", i, e);
-                    return Err(e);
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
                 }
                 Err(e) => {
                     error!("Worker {} panicked: {}", i, e);
-                    return Err(DnsxError::Other(format!("Worker {} panicked: {}", i, e)));
+                    if first_error.is_none() {
+                        first_error =
+                            Some(DnsxError::Export(format!("Worker {} panicked: {}", i, e)));
+                    }
                 }
             }
+        }
+
+        if let Some(err) = first_error {
+            return Err(err);
         }
 
         let metrics = self.metrics.lock().await;
@@ -529,11 +572,28 @@ impl Exporter for CassandraExporter {
 
 impl Drop for CassandraExporter {
     fn drop(&mut self) {
-        // Ensure all remaining workers are aborted when the exporter is dropped
         if let Ok(workers) = self.workers.try_lock() {
             for worker in workers.iter() {
                 worker.abort();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cql_identifier;
+
+    #[test]
+    fn validates_cql_identifiers() {
+        assert!(validate_cql_identifier("keyspace", "dnsx").is_ok());
+        assert!(validate_cql_identifier("table", "dns_records_v2").is_ok());
+        assert!(validate_cql_identifier("table", "_internal").is_ok());
+
+        assert!(validate_cql_identifier("keyspace", "").is_err());
+        assert!(validate_cql_identifier("keyspace", "1starts_with_digit").is_err());
+        assert!(validate_cql_identifier("table", "records; DROP KEYSPACE dnsx;").is_err());
+        assert!(validate_cql_identifier("table", "dnsx-records").is_err());
+        assert!(validate_cql_identifier("table", &"a".repeat(49)).is_err());
     }
 }

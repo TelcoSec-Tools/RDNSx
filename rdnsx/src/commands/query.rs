@@ -1,13 +1,18 @@
 //! Query command implementation
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Args;
+use futures::stream::{self, StreamExt};
 use rdnsx_core::{
-    config::DnsxOptions, CachedDnsClient, DnsCache, DnsxClient, RecordType, RecordValue,
-    ResolverPool, ResponseCode, WildcardFilter,
+    config::DnsxOptions, lookup_ip_asn, CachedDnsClient, DnsCache, DnsxClient, IpAsnRecord,
+    RecordType, RecordValue, ResolverPool, ResponseCode, WildcardFilter,
 };
+use tokio::sync::RwLock;
 
 use crate::cli::Config;
 use crate::exporters::{CassandraTuning, ExportSink};
@@ -63,6 +68,10 @@ pub struct QueryArgs {
     #[arg(long)]
     pub srv: bool,
 
+    /// AFSDB records
+    #[arg(long)]
+    pub afsdb: bool,
+
     /// CAA records
     #[arg(long)]
     pub caa: bool,
@@ -110,10 +119,6 @@ pub struct QueryArgs {
     /// NSEC3 records
     #[arg(long)]
     pub nsec3: bool,
-
-    /// AFSDB records
-    #[arg(long)]
-    pub afsdb: bool,
 
     /// RRSIG records
     #[arg(long)]
@@ -178,14 +183,14 @@ pub struct QueryArgs {
     pub cassandra_workers: usize,
 }
 
-pub async fn run(args: QueryArgs, config: Config) -> Result<()> {
-    use futures::stream::{self, StreamExt};
+type AsnCache = Arc<RwLock<HashMap<IpAddr, Option<IpAsnRecord>>>>;
 
+pub async fn run(args: QueryArgs, config: Config) -> Result<()> {
     let record_types = determine_record_types(&args)?;
 
     let dns_options = DnsxOptions {
         resolvers: config.core_config.resolvers.servers.clone(),
-        timeout: std::time::Duration::from_secs(config.core_config.resolvers.timeout),
+        timeout: Duration::from_secs(config.core_config.resolvers.timeout),
         retries: config.core_config.resolvers.retries,
         concurrency: config.core_config.performance.threads,
         rate_limit: config.core_config.performance.rate_limit,
@@ -225,21 +230,20 @@ pub async fn run(args: QueryArgs, config: Config) -> Result<()> {
                 args.cache_ttl, args.cache_size
             );
         }
-        let cache = DnsCache::new(
-            args.cache_size,
-            std::time::Duration::from_secs(args.cache_ttl),
-        );
+        let cache = DnsCache::new(args.cache_size, Duration::from_secs(args.cache_ttl));
         let cached = Arc::new(CachedDnsClient::new(client, cache));
         (cached.clone(), Some(cached))
     } else {
         (Arc::new(client), None)
     };
 
+    let asn_cache: Option<AsnCache> = args.asn.then(|| Arc::new(RwLock::new(HashMap::new())));
+
     // Domains are read lazily and results are written as soon as each domain
     // completes, so memory use does not grow with the size of the input.
     let domains = domain_source(&args)?;
     let concurrency = config.core_config.performance.threads.max(1);
-    let start = std::time::Instant::now();
+    let start = Instant::now();
 
     let results = stream::iter(domains)
         .filter_map(|line| async move {
@@ -256,9 +260,11 @@ pub async fn run(args: QueryArgs, config: Config) -> Result<()> {
         })
         .map(|domain| {
             let client = Arc::clone(&client);
+            let resolver_pool = Arc::clone(&resolver_pool);
             let record_types = record_types.clone();
             let allowed_rcodes = allowed_rcodes.clone();
             let wildcard_filter = wildcard_filter.clone();
+            let asn_cache = asn_cache.clone();
             async move {
                 let mut records = Vec::new();
                 let mut errors = Vec::new();
@@ -274,7 +280,7 @@ pub async fn run(args: QueryArgs, config: Config) -> Result<()> {
                             } else {
                                 Vec::new()
                             };
-                            let found = match &wildcard_filter {
+                            let mut found = match &wildcard_filter {
                                 Some(filter) => match filter.filter(found.clone()).await {
                                     Ok(kept) => kept,
                                     Err(e) => {
@@ -287,6 +293,25 @@ pub async fn run(args: QueryArgs, config: Config) -> Result<()> {
                                 },
                                 None => found,
                             };
+
+                            if let Some(cache) = &asn_cache {
+                                for rec in &mut found {
+                                    if let RecordValue::Ip(ip) = rec.value {
+                                        let cached = { cache.read().await.get(&ip).cloned() };
+                                        let asn_info = match cached {
+                                            Some(hit) => hit,
+                                            None => {
+                                                let fetched =
+                                                    lookup_ip_asn(&resolver_pool, &ip).await.ok();
+                                                cache.write().await.insert(ip, fetched.clone());
+                                                fetched
+                                            }
+                                        };
+                                        rec.asn = asn_info;
+                                    }
+                                }
+                            }
+
                             records.extend(found);
                         }
                         Err(e) => errors.push(format!(
@@ -313,17 +338,7 @@ pub async fn run(args: QueryArgs, config: Config) -> Result<()> {
             eprintln!("{}", error);
         }
         for record in &records {
-            let asn = if args.asn {
-                match &record.value {
-                    RecordValue::Ip(ip) => rdnsx_core::asn::lookup_ip_asn(&resolver_pool, ip)
-                        .await
-                        .ok(),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            output.write_record_with_asn(record, args.resp_only, asn.as_ref())?;
+            output.write_record(record, args.resp_only)?;
             sink.export(record).await;
         }
         total_records += records.len();
@@ -393,125 +408,66 @@ fn domain_source(
 fn determine_record_types(args: &QueryArgs) -> Result<Vec<RecordType>> {
     let mut types = Vec::new();
 
-    // If --record-type is specified, use those
     if !args.record_type.is_empty() {
         for rt in &args.record_type {
-            match rt.to_uppercase().as_str() {
-                "A" => types.push(RecordType::A),
-                "AAAA" => types.push(RecordType::Aaaa),
-                "CNAME" => types.push(RecordType::Cname),
-                "MX" => types.push(RecordType::Mx),
-                "TXT" => types.push(RecordType::Txt),
-                "NS" => types.push(RecordType::Ns),
-                "SOA" => types.push(RecordType::Soa),
-                "PTR" => types.push(RecordType::Ptr),
-                "SRV" => types.push(RecordType::Srv),
-                "AFSDB" => types.push(RecordType::Afsdb),
-                "CAA" => types.push(RecordType::Caa),
-                "CERT" => types.push(RecordType::Cert),
-                "DNAME" => types.push(RecordType::Dname),
-                "DNSKEY" => types.push(RecordType::Dnskey),
-                "DS" => types.push(RecordType::Ds),
-                "HINFO" => types.push(RecordType::Hinfo),
-                "HTTPS" => types.push(RecordType::Https),
-                "KEY" => types.push(RecordType::Key),
-                "LOC" => types.push(RecordType::Loc),
-                "NAPTR" => types.push(RecordType::Naptr),
-                "NSEC" => types.push(RecordType::Nsec),
-                "NSEC3" => types.push(RecordType::Nsec3),
-                "RRSIG" => types.push(RecordType::Rrsig),
-                "SSHFP" => types.push(RecordType::Sshfp),
-                "SVCB" => types.push(RecordType::Svcb),
-                "TLSA" => types.push(RecordType::Tlsa),
-                "URI" => types.push(RecordType::Uri),
-                _ => anyhow::bail!("Unknown record type '{}'", rt),
+            for part in rt.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                match part.parse::<RecordType>() {
+                    Ok(RecordType::Opt) | Err(_) => bail!("Unknown record type '{}'", part),
+                    Ok(parsed) => {
+                        if !types.contains(&parsed) {
+                            types.push(parsed);
+                        }
+                    }
+                }
             }
+        }
+        if types.is_empty() {
+            bail!("No valid record types specified");
         }
         return Ok(types);
     }
 
-    // Fall back to individual flags
-    if args.aaaa {
-        types.push(RecordType::Aaaa);
-    }
-    if args.cname {
-        types.push(RecordType::Cname);
-    }
-    if args.mx {
-        types.push(RecordType::Mx);
-    }
-    if args.txt {
-        types.push(RecordType::Txt);
-    }
-    if args.ns {
-        types.push(RecordType::Ns);
-    }
-    if args.soa {
-        types.push(RecordType::Soa);
-    }
-    if args.ptr {
-        types.push(RecordType::Ptr);
-    }
-    if args.srv {
-        types.push(RecordType::Srv);
-    }
-    if args.caa {
-        types.push(RecordType::Caa);
-    }
-    if args.cert {
-        types.push(RecordType::Cert);
-    }
-    if args.dname {
-        types.push(RecordType::Dname);
-    }
-    if args.dnskey {
-        types.push(RecordType::Dnskey);
-    }
-    if args.ds {
-        types.push(RecordType::Ds);
-    }
-    if args.hinfo {
-        types.push(RecordType::Hinfo);
-    }
-    if args.https {
-        types.push(RecordType::Https);
-    }
-    if args.key {
-        types.push(RecordType::Key);
-    }
-    if args.loc {
-        types.push(RecordType::Loc);
-    }
-    if args.naptr {
-        types.push(RecordType::Naptr);
-    }
-    if args.nsec {
-        types.push(RecordType::Nsec);
-    }
-    if args.nsec3 {
-        types.push(RecordType::Nsec3);
-    }
-    if args.afsdb {
-        types.push(RecordType::Afsdb);
-    }
-    if args.rrsig {
-        types.push(RecordType::Rrsig);
-    }
-    if args.sshfp {
-        types.push(RecordType::Sshfp);
-    }
-    if args.svcb {
-        types.push(RecordType::Svcb);
-    }
-    if args.tlsa {
-        types.push(RecordType::Tlsa);
-    }
-    if args.uri {
-        types.push(RecordType::Uri);
+    let flag_map = [
+        (args.a, RecordType::A),
+        (args.aaaa, RecordType::Aaaa),
+        (args.cname, RecordType::Cname),
+        (args.mx, RecordType::Mx),
+        (args.txt, RecordType::Txt),
+        (args.ns, RecordType::Ns),
+        (args.soa, RecordType::Soa),
+        (args.ptr, RecordType::Ptr),
+        (args.srv, RecordType::Srv),
+        (args.afsdb, RecordType::Afsdb),
+        (args.caa, RecordType::Caa),
+        (args.cert, RecordType::Cert),
+        (args.dname, RecordType::Dname),
+        (args.dnskey, RecordType::Dnskey),
+        (args.ds, RecordType::Ds),
+        (args.hinfo, RecordType::Hinfo),
+        (args.https, RecordType::Https),
+        (args.key, RecordType::Key),
+        (args.loc, RecordType::Loc),
+        (args.naptr, RecordType::Naptr),
+        (args.nsec, RecordType::Nsec),
+        (args.nsec3, RecordType::Nsec3),
+        (args.rrsig, RecordType::Rrsig),
+        (args.sshfp, RecordType::Sshfp),
+        (args.svcb, RecordType::Svcb),
+        (args.tlsa, RecordType::Tlsa),
+        (args.uri, RecordType::Uri),
+    ];
+
+    for (enabled, rtype) in flag_map {
+        if enabled && !types.contains(&rtype) {
+            types.push(rtype);
+        }
     }
 
-    // Default to A if no specific types requested
-    if types.is_empty() || args.a {
+    if types.is_empty() {
         types.push(RecordType::A);
     }
 
@@ -530,4 +486,41 @@ fn parse_rcodes(rcode_str: &Option<String>) -> Result<Vec<ResponseCode>> {
                 .ok_or_else(|| anyhow::anyhow!("Unknown response code '{}'", c.trim()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        query: QueryArgs,
+    }
+
+    #[test]
+    fn parses_all_record_types_including_afsdb() {
+        let cli = TestCli::parse_from(["rdnsx", "example.com", "-t", "AFSDB", "-t", "HTTPS,SVCB"]);
+        let types = determine_record_types(&cli.query).unwrap();
+        assert_eq!(
+            types,
+            vec![RecordType::Afsdb, RecordType::Https, RecordType::Svcb]
+        );
+
+        let cli_flag = TestCli::parse_from(["rdnsx", "example.com", "--afsdb"]);
+        assert_eq!(
+            determine_record_types(&cli_flag.query).unwrap(),
+            vec![RecordType::Afsdb]
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_record_type_and_rcode() {
+        let cli = TestCli::parse_from(["rdnsx", "example.com", "-t", "NOT_A_TYPE"]);
+        assert!(determine_record_types(&cli.query).is_err());
+        let opt_cli = TestCli::parse_from(["rdnsx", "example.com", "-t", "OPT"]);
+        assert!(determine_record_types(&opt_cli.query).is_err());
+        assert!(parse_rcodes(&Some("BADCODE".to_string())).is_err());
+    }
 }

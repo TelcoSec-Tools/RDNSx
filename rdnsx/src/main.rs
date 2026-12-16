@@ -26,7 +26,7 @@ pub const BANNER: &str = r#"
 "#;
 
 pub fn print_banner() {
-    print!("{}", BANNER);
+    eprint!("{}", BANNER);
 }
 
 #[tokio::main]
@@ -34,14 +34,15 @@ async fn main() -> Result<()> {
     // Parse CLI arguments first to check for silent mode
     let cli = Cli::parse();
 
-    // Print banner unless silent mode is enabled
+    // Print banner to stderr unless silent mode is enabled, keeping stdout clean for piping/JSON
     if !cli.silent {
         print_banner();
-        println!();
+        eprintln!();
     }
 
-    // Initialize tracing
+    // Initialize tracing on stderr so diagnostic logs never pollute stdout results
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(EnvFilter::from_default_env())
         .init();
 

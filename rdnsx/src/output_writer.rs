@@ -6,14 +6,14 @@ use rdnsx_core::DnsRecord;
 use std::io::{self, BufWriter, Write};
 
 pub struct OutputWriter {
-    writer: BufWriter<Box<dyn Write>>,
+    writer: BufWriter<Box<dyn Write + Send>>,
     json_output: bool,
     silent: bool,
 }
 
 impl OutputWriter {
     pub fn new(output_file: Option<String>, json_output: bool, silent: bool) -> Result<Self> {
-        let raw_writer: Box<dyn Write> = if let Some(file) = output_file {
+        let raw_writer: Box<dyn Write + Send> = if let Some(file) = output_file {
             Box::new(std::fs::File::create(file)?)
         } else {
             Box::new(io::stdout())
@@ -41,6 +41,13 @@ impl OutputWriter {
         if resp_only {
             if record.is_negative() {
                 writeln!(self.writer, "{}", record.response_code)?;
+            } else if let Some(asn) = &record.asn {
+                writeln!(
+                    self.writer,
+                    "{} [{}]",
+                    record.value,
+                    format_asn_summary(asn)
+                )?;
             } else {
                 writeln!(self.writer, "{}", record.value)?;
             }
@@ -55,28 +62,17 @@ impl OutputWriter {
     }
 
     /// Write a record, with its origin AS when one is given
+    #[allow(dead_code)]
     pub fn write_record_with_asn(
         &mut self,
         record: &DnsRecord,
         resp_only: bool,
         asn: Option<&IpAsnRecord>,
     ) -> Result<()> {
-        let Some(asn) = asn else {
+        let Some(asn) = asn.or(record.asn.as_ref()) else {
             return self.write_record(record, resp_only);
         };
-        let summary = format!(
-            "AS{} {}{}{}",
-            asn.asn,
-            asn.prefix,
-            asn.country
-                .as_deref()
-                .map(|c| format!(" {}", c))
-                .unwrap_or_default(),
-            asn.as_name
-                .as_deref()
-                .map(|n| format!(" {}", n))
-                .unwrap_or_default()
-        );
+        let summary = format_asn_summary(asn);
         if resp_only {
             writeln!(self.writer, "{} [{}]", record.value, summary)?;
         } else if self.json_output {
@@ -86,7 +82,11 @@ impl OutputWriter {
             }
             writeln!(self.writer, "{}", json)?;
         } else {
-            writeln!(self.writer, "{} [{}]", record, summary)?;
+            writeln!(
+                self.writer,
+                "{} [{}] [{}]",
+                record.domain, record.value, summary
+            )?;
         }
         Ok(())
     }
@@ -106,4 +106,20 @@ impl OutputWriter {
         self.writer.flush()?;
         Ok(())
     }
+}
+
+fn format_asn_summary(asn: &IpAsnRecord) -> String {
+    format!(
+        "AS{} {}{}{}",
+        asn.asn,
+        asn.prefix,
+        asn.country
+            .as_deref()
+            .map(|c| format!(" {}", c))
+            .unwrap_or_default(),
+        asn.as_name
+            .as_deref()
+            .map(|n| format!(" {}", n))
+            .unwrap_or_default()
+    )
 }

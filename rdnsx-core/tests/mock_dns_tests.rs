@@ -256,6 +256,10 @@ async fn finds_spf_dmarc_and_dkim() {
     assert_eq!(result.dkim_selectors.len(), 1);
     assert_eq!(result.dkim_selectors[0].selector, "selector1");
     assert!(result.dkim_selectors[0].record.contains("p=MIGfMA0"));
+    let spf_analysis = result.spf_analysis.expect("SPF analysis populated");
+    assert_eq!(spf_analysis.all_mechanism.as_deref(), Some("-all"));
+    let dmarc_analysis = result.dmarc_analysis.expect("DMARC analysis populated");
+    assert_eq!(dmarc_analysis.policy.as_deref(), Some("reject"));
 }
 
 #[tokio::test]
@@ -421,6 +425,25 @@ async fn complete_zone_transfer_is_marked_complete() {
 }
 
 #[tokio::test]
+async fn axfr_enforces_max_record_limit() {
+    use rdnsx_core::zone_transfer::ZoneTransferEnumerator;
+
+    let addr = spawn(zone()).await;
+    let pool = Arc::new(ResolverPool::new(&options(&[addr])).unwrap());
+    let enumerator = ZoneTransferEnumerator::new(pool).with_max_records(2);
+
+    let result = enumerator
+        .enumerate("rdnsx.test", &[addr.to_string()])
+        .await
+        .unwrap();
+    assert!(result.successful_transfers.is_empty());
+    assert_eq!(result.failed_transfers.len(), 1);
+    assert!(result.failed_transfers[0]
+        .1
+        .contains("maximum record limit"));
+}
+
+#[tokio::test]
 async fn wildcard_cname_chains_are_filtered() {
     let mut z = zone().a("edge.cdn.rdnsx.test.", [203, 0, 113, 9]);
     z.wildcard_cname = Some((name("cw.rdnsx.test."), name("edge.cdn.rdnsx.test.")));
@@ -442,17 +465,166 @@ async fn wildcard_cname_chains_are_filtered() {
 }
 
 #[tokio::test]
-async fn wildcard_analysis_reports_uncovered_types() {
-    let addr = spawn(zone()).await;
+async fn wildcard_analysis_reports_uncovered_types_and_real_ttl() {
+    let z = zone().cname("googleish.rdnsx.test.", "mail.googlemail.com.");
+    let addr = spawn(z).await;
     let pool = Arc::new(ResolverPool::new(&options(&[addr])).unwrap());
-    let enumerator = DnsEnumerator::new(pool);
+    let enumerator = DnsEnumerator::new(pool).with_cdn_asn_lookup(false);
+
+    let non_cdn = enumerator
+        .cdn_detection("googleish.rdnsx.test")
+        .await
+        .unwrap();
+    assert!(non_cdn.cdn_provider.is_none());
+    assert!(!non_cdn.analysis.is_behind_cdn);
 
     let analysis = enumerator
         .wildcard_analysis("wild.rdnsx.test")
         .await
         .unwrap();
     assert!(analysis.has_wildcard);
+    assert!(!analysis.wildcard_records.is_empty());
+    assert_eq!(analysis.wildcard_records[0].ttl, 60);
+    assert!(analysis.wildcard_records[0].query_time_ms > 0.0);
     // The mock wildcard only covers A, so the other types tell hosts apart
     assert!(!analysis.bypass_attempts.is_empty());
     assert!(analysis.bypass_attempts.iter().all(|a| a.success));
+}
+
+#[tokio::test]
+async fn threegpp_resolves_snaptr_plmn_and_enum() {
+    use rdnsx_core::{PlmnId, ThreeGppEnumerator, ThreeGppScanOptions};
+
+    let z = MockZone::new("3gppnetwork.org.")
+        // Public VoWiFi ePDG
+        .a(
+            "epdg.epc.mnc015.mcc234.pub.3gppnetwork.org.",
+            [198, 51, 100, 20],
+        )
+        // 5G Core NRF
+        .a("nrf.5gc.mnc015.mcc234.3gppnetwork.org.", [192, 0, 2, 80])
+        // Non-terminal NAPTR on TAC redirecting to MME pool node
+        .naptr(
+            "tac-lb01.tac-hb00.tac.epc.mnc015.mcc234.3gppnetwork.org.",
+            10,
+            10,
+            "",
+            "",
+            "",
+            "mmegi8001.mme.epc.mnc015.mcc234.3gppnetwork.org.",
+        )
+        // S-NAPTR "s" -> SRV -> A for MME
+        .naptr(
+            "mmegi8001.mme.epc.mnc015.mcc234.3gppnetwork.org.",
+            10,
+            50,
+            "s",
+            "x-3gpp-mme:x-s10:x-s11",
+            "",
+            "_gtp._udp.mme.epc.mnc015.mcc234.3gppnetwork.org.",
+        )
+        .srv(
+            "_gtp._udp.mme.epc.mnc015.mcc234.3gppnetwork.org.",
+            10,
+            100,
+            2123,
+            "mme01.epc.mnc015.mcc234.3gppnetwork.org.",
+        )
+        .a("mme01.epc.mnc015.mcc234.3gppnetwork.org.", [192, 0, 2, 50])
+        // S-NAPTR "a" -> A for PGW on internet APN
+        .naptr(
+            "internet.apn.epc.mnc015.mcc234.3gppnetwork.org.",
+            10,
+            20,
+            "a",
+            "x-3gpp-pgw:x-s5-gtp:x-s8-gtp",
+            "",
+            "pgw01.epc.mnc015.mcc234.3gppnetwork.org.",
+        )
+        .a("pgw01.epc.mnc015.mcc234.3gppnetwork.org.", [192, 0, 2, 60])
+        // E.164 ENUM record
+        .naptr(
+            "3.2.1.0.0.9.0.0.7.7.4.4.e164.arpa.",
+            100,
+            10,
+            "u",
+            "E2U+sip",
+            "!^.*$!sip:+447700900123@ims.mnc015.mcc234.3gppnetwork.org!",
+            ".",
+        );
+
+    let addr = spawn(z).await;
+    let pool = Arc::new(ResolverPool::new(&options(&[addr])).unwrap());
+    let engine = ThreeGppEnumerator::new(pool);
+
+    // 1. S-NAPTR multi-hop chain resolution (non-terminal "" -> "s" -> SRV -> A)
+    let snaptr = engine
+        .resolve_snaptr("tac-lb01.tac-hb00.tac.epc.mnc015.mcc234.3gppnetwork.org")
+        .await
+        .unwrap();
+    assert_eq!(snaptr.endpoints.len(), 1);
+    assert_eq!(
+        snaptr.endpoints[0].hostname,
+        "mme01.epc.mnc015.mcc234.3gppnetwork.org"
+    );
+    assert_eq!(snaptr.endpoints[0].port, Some(2123));
+    assert_eq!(
+        snaptr.endpoints[0].addresses,
+        vec!["192.0.2.50".parse::<IpAddr>().unwrap()]
+    );
+    assert!(snaptr.endpoints[0]
+        .node_type
+        .as_deref()
+        .unwrap()
+        .starts_with("MME"));
+    assert_eq!(
+        snaptr.endpoints[0].interfaces,
+        vec!["S10-GTPv2C", "S11-GTPv2C"]
+    );
+
+    // 2. Full PLMN discovery (public + private EPC/5GC + TAC)
+    let plmn: PlmnId = "234-15".parse().unwrap();
+    let full = engine
+        .enumerate_plmn(
+            &plmn,
+            &ThreeGppScanOptions {
+                tacs: vec![0x0001],
+                concurrency: 8,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let discovered_fqdns: Vec<&str> = full.active_hosts.iter().map(|h| h.fqdn.as_str()).collect();
+    assert!(discovered_fqdns.contains(&"epdg.epc.mnc015.mcc234.pub.3gppnetwork.org"));
+    assert!(discovered_fqdns.contains(&"internet.apn.epc.mnc015.mcc234.3gppnetwork.org"));
+    assert!(discovered_fqdns.contains(&"nrf.5gc.mnc015.mcc234.3gppnetwork.org"));
+    assert!(discovered_fqdns.contains(&"tac-lb01.tac-hb00.tac.epc.mnc015.mcc234.3gppnetwork.org"));
+
+    // Public-only mode restricts to `.pub.3gppnetwork.org`
+    let pub_only = engine
+        .enumerate_plmn(
+            &plmn,
+            &ThreeGppScanOptions {
+                public_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_only.active_hosts.len(), 1);
+    assert_eq!(
+        pub_only.active_hosts[0].fqdn,
+        "epdg.epc.mnc015.mcc234.pub.3gppnetwork.org"
+    );
+
+    // 3. E.164 ENUM lookup
+    let enum_res = engine
+        .lookup_enum("+44 7700 900123", "e164.arpa")
+        .await
+        .unwrap();
+    assert_eq!(
+        enum_res.resolved_uris,
+        vec!["sip:+447700900123@ims.mnc015.mcc234.3gppnetwork.org"]
+    );
 }

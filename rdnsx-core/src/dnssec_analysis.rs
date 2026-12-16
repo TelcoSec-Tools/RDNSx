@@ -168,8 +168,10 @@ impl DnssecAnalyzer {
             if let Ok(apex) = raw::fqdn(domain) {
                 let opts = RawQueryOptions {
                     dnssec_ok: true,
+                    timeout: self.resolver_pool.timeout(),
                     ..Default::default()
                 };
+                self.resolver_pool.throttle().await;
                 if let Ok(msg) = raw::raw_query(server, &apex, HRecordType::SOA, opts).await {
                     result.rrsig_records = msg
                         .answers
@@ -177,6 +179,7 @@ impl DnssecAnalyzer {
                         .filter(|r| r.record_type() == HRecordType::RRSIG)
                         .count();
                 }
+                self.resolver_pool.throttle().await;
                 if let Ok(msg) = raw::raw_query(server, &apex, HRecordType::NSEC, opts).await {
                     for record in &msg.answers {
                         if let RData::DNSSEC(DNSSECRData::NSEC(nsec)) = &record.data {
@@ -187,6 +190,7 @@ impl DnssecAnalyzer {
                         }
                     }
                 }
+                self.resolver_pool.throttle().await;
                 if let Ok(msg) = raw::raw_query(server, &apex, HRecordType::NSEC3PARAM, opts).await
                 {
                     result.nsec3_records = msg
@@ -370,10 +374,12 @@ impl DnssecAnalyzer {
 
         let opts = RawQueryOptions {
             dnssec_ok: true,
+            timeout: self.resolver_pool.timeout(),
             ..Default::default()
         };
 
         // Detect NSEC3: walking hashed names is not possible without offline cracking
+        self.resolver_pool.throttle().await;
         if let Ok(msg) = raw::raw_query(server, &apex, HRecordType::NSEC3PARAM, opts).await {
             if msg
                 .answers
@@ -400,6 +406,7 @@ impl DnssecAnalyzer {
                 break;
             }
 
+            self.resolver_pool.throttle().await;
             let nsec = match find_nsec(server, &current, opts).await {
                 Ok(Some(nsec)) => nsec,
                 Ok(None) => {

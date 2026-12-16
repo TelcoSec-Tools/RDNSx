@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::Args;
 use rdnsx_core::{Bruteforcer, DnsxClient, RecordType, ResolverPool, WildcardFilter};
 
@@ -34,24 +34,8 @@ pub struct BruteforceArgs {
 }
 
 pub async fn run(args: BruteforceArgs, config: Config) -> Result<()> {
-    // Parse record type
-    let record_type = match args.record_type.to_uppercase().as_str() {
-        "A" => RecordType::A,
-        "AAAA" => RecordType::Aaaa,
-        "CNAME" => RecordType::Cname,
-        "MX" => RecordType::Mx,
-        "TXT" => RecordType::Txt,
-        "NS" => RecordType::Ns,
-        "SOA" => RecordType::Soa,
-        "PTR" => RecordType::Ptr,
-        "SRV" => RecordType::Srv,
-        "CAA" => RecordType::Caa,
-        _ => {
-            bail!("Unsupported record type: {}", args.record_type);
-        }
-    };
+    let record_type: RecordType = args.record_type.parse()?;
 
-    // Create DNS client
     let dns_options = rdnsx_core::config::DnsxOptions {
         resolvers: config.core_config.resolvers.servers.clone(),
         timeout: std::time::Duration::from_secs(config.core_config.resolvers.timeout),
@@ -62,7 +46,6 @@ pub async fn run(args: BruteforceArgs, config: Config) -> Result<()> {
     let resolver_pool = Arc::new(ResolverPool::new(&dns_options)?);
     let client = Arc::new(DnsxClient::from_pool(Arc::clone(&resolver_pool)));
 
-    // Create output writer
     let mut output = OutputWriter::new(
         config.output_file.clone(),
         config.json_output,
@@ -80,7 +63,6 @@ pub async fn run(args: BruteforceArgs, config: Config) -> Result<()> {
         let mut bruteforcer =
             Bruteforcer::new(Arc::clone(&client), config.core_config.performance.threads);
         if !args.no_wildcard_filter {
-            // With a placeholder (FUZZ.dev.example.com) the zone to probe is what follows it
             let base = match domain.find(&args.placeholder) {
                 Some(pos) => domain[pos + args.placeholder.len()..]
                     .trim_start_matches('.')
@@ -97,23 +79,36 @@ pub async fn run(args: BruteforceArgs, config: Config) -> Result<()> {
             bruteforcer = bruteforcer.with_wildcard_filter(filter);
         }
 
-        let results = bruteforcer
-            .enumerate_with_records(domain, &args.wordlist, &args.placeholder, record_type)
+        let sink_ref = &sink;
+        bruteforcer
+            .enumerate_for_each(
+                domain,
+                &args.wordlist,
+                &args.placeholder,
+                record_type,
+                |subdomain, records| {
+                    if !config.silent {
+                        eprintln!(
+                            "Found subdomain: {} with {} records",
+                            subdomain,
+                            records.len()
+                        );
+                    }
+                    let res = records.iter().try_for_each(|record| {
+                        output
+                            .write_record(record, false)
+                            .map_err(|e| rdnsx_core::DnsxError::Other(e.to_string()))
+                    });
+                    async move {
+                        res?;
+                        for record in &records {
+                            sink_ref.export(record).await;
+                        }
+                        Ok(())
+                    }
+                },
+            )
             .await?;
-
-        for (subdomain, records) in results {
-            if !config.silent {
-                eprintln!(
-                    "Found subdomain: {} with {} records",
-                    subdomain,
-                    records.len()
-                );
-            }
-            for record in records {
-                output.write_record(&record, false)?;
-                sink.export(&record).await;
-            }
-        }
     }
 
     sink.finish().await?;

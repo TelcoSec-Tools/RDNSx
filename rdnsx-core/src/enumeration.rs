@@ -10,6 +10,7 @@ use crate::dnssec_analysis::{DnssecAnalyzer, DnssecEnumerationResult, ZoneWalkin
 use crate::email_security::{EmailSecurityEnumerator, EmailSecurityResult};
 use crate::error::{DnsxError, Result};
 use crate::resolver::ResolverPool;
+use crate::threegpp::{PlmnId, ThreeGppEnumerator, ThreeGppPlmnResult, ThreeGppScanOptions};
 use crate::types::RecordType;
 use crate::wildcard::{WildcardAnalysis, WildcardFilter};
 use crate::zone_transfer::{ZoneTransferEnumerator, ZoneTransferResult};
@@ -29,18 +30,43 @@ pub struct DnsEnumerator {
     email_security: EmailSecurityEnumerator,
     cdn_detector: CdnDetector,
     dnssec_analyzer: DnssecAnalyzer,
+    threegpp: ThreeGppEnumerator,
+    http_client: reqwest::Client,
 }
 
 impl DnsEnumerator {
     /// Create a new DNS enumerator
     pub fn new(resolver_pool: Arc<ResolverPool>) -> Self {
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(45))
+            .user_agent(concat!("rdnsx/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
             resolver_pool: resolver_pool.clone(),
             zone_transfer: ZoneTransferEnumerator::new(resolver_pool.clone()),
             email_security: EmailSecurityEnumerator::new(resolver_pool.clone()),
             cdn_detector: CdnDetector::new(resolver_pool.clone()),
-            dnssec_analyzer: DnssecAnalyzer::new(resolver_pool),
+            dnssec_analyzer: DnssecAnalyzer::new(resolver_pool.clone()),
+            threegpp: ThreeGppEnumerator::new(resolver_pool),
+            http_client,
         }
+    }
+
+    /// Enumerate 3GPP PLMN infrastructure (`MCC-MNC` or `mnc<MNC>.mcc<MCC>.3gppnetwork.org`)
+    pub async fn threegpp_enumeration(
+        &self,
+        plmn_spec: &str,
+        options: &ThreeGppScanOptions,
+    ) -> Result<ThreeGppPlmnResult> {
+        let plmn: PlmnId = plmn_spec.parse()?;
+        self.threegpp.enumerate_plmn(&plmn, options).await
+    }
+
+    /// Access the underlying 3GPP enumerator (S-NAPTR & E.164 ENUM)
+    pub fn threegpp(&self) -> &ThreeGppEnumerator {
+        &self.threegpp
     }
 
     /// Attempt DNS zone transfer (AXFR) against specified servers
@@ -140,23 +166,21 @@ impl DnsEnumerator {
 
     /// Passive subdomain discovery from Certificate Transparency logs (crt.sh).
     ///
-    /// No DNS queries are sent for the target. `historical_ips` stays empty: no
-    /// built-in source provides historical resolutions yet; implement
-    /// [`PassiveDnsSource`] to add one.
+    /// No DNS queries are sent for the target; implement [`PassiveDnsSource`] to add
+    /// additional passive data sources.
     pub async fn passive_dns_enumeration(
         &self,
         domain: &str,
     ) -> Result<crate::enumeration_types::PassiveDnsResult> {
         info!("Performing passive DNS enumeration for: {}", domain);
 
-        // Passive only: nothing is sent to the target's nameservers. The active
-        // probe ([`LocalResolutionSource`]) is available separately.
-        let sources: Vec<Box<dyn PassiveDnsSource>> = vec![Box::new(CrtShSource)];
+        // Passive only: nothing is sent to the target's nameservers.
+        let sources: Vec<Box<dyn PassiveDnsSource>> =
+            vec![Box::new(CrtShSource::with_client(self.http_client.clone()))];
 
         let mut combined_result = crate::enumeration_types::PassiveDnsResult {
             domain: domain.to_string(),
             subdomains: Vec::new(),
-            historical_ips: Vec::new(),
             last_seen: None,
             data_sources: Vec::new(),
             source_errors: Vec::new(),
@@ -171,7 +195,6 @@ impl DnsEnumerator {
             }
             if let Ok(result) = lookup {
                 combined_result.subdomains.extend(result.subdomains);
-                combined_result.historical_ips.extend(result.historical_ips);
                 combined_result.data_sources.push(source.name().to_string());
 
                 if let Some(source_last_seen) = result.last_seen {
@@ -241,14 +264,20 @@ impl DnsEnumerator {
             response_time_ms: 0,
         };
 
+        let probe_timeout = self.resolver_pool.timeout();
+
         // 1. Liveness / EDNS: SOA of the probe zone with an OPT record
         let probe_zone = raw::fqdn(zone.unwrap_or("."))?;
         let start = std::time::Instant::now();
+        self.resolver_pool.throttle().await;
         let edns_probe = raw::raw_query(
             addr,
             &probe_zone,
             HRecordType::SOA,
-            RawQueryOptions::default(),
+            RawQueryOptions {
+                timeout: probe_timeout,
+                ..Default::default()
+            },
         )
         .await
         .map_err(|e| DnsxError::Other(format!("Server fingerprinting failed: {}", e)))?;
@@ -259,6 +288,7 @@ impl DnsEnumerator {
         let chaos = RawQueryOptions {
             class: DNSClass::CH,
             edns: false,
+            timeout: probe_timeout,
             ..Default::default()
         };
         for (label, slot) in [
@@ -267,6 +297,7 @@ impl DnsEnumerator {
             ("id.server", &mut fingerprint.id_server),
         ] {
             if let Ok(name) = raw::fqdn(label) {
+                self.resolver_pool.throttle().await;
                 if let Ok(msg) = raw::raw_query(addr, &name, HRecordType::TXT, chaos).await {
                     *slot = raw::first_txt(&msg);
                 }
@@ -276,9 +307,11 @@ impl DnsEnumerator {
         // 3. Recursion: ask for a name the server is unlikely to be authoritative for
         let recursive = RawQueryOptions {
             recursion_desired: true,
+            timeout: probe_timeout,
             ..Default::default()
         };
         if let Ok(name) = raw::fqdn("example.com") {
+            self.resolver_pool.throttle().await;
             if let Ok(msg) = raw::raw_query(addr, &name, HRecordType::A, recursive).await {
                 fingerprint.recursion_available = msg.recursion_available
                     && msg.response_code == hickory_resolver::proto::op::ResponseCode::NoError
@@ -290,8 +323,10 @@ impl DnsEnumerator {
         let dnssec = RawQueryOptions {
             dnssec_ok: true,
             recursion_desired: zone.is_none(),
+            timeout: probe_timeout,
             ..Default::default()
         };
+        self.resolver_pool.throttle().await;
         if let Ok(msg) = raw::raw_query(addr, &probe_zone, HRecordType::SOA, dnssec).await {
             fingerprint.dnssec_support = msg
                 .answers
@@ -300,11 +335,15 @@ impl DnsEnumerator {
         }
 
         // 5. TCP transport: a real DNS query over TCP, not just a connect
+        self.resolver_pool.throttle().await;
         fingerprint.tcp_support = raw::raw_query_tcp(
             addr,
             &probe_zone,
             HRecordType::SOA,
-            RawQueryOptions::default(),
+            RawQueryOptions {
+                timeout: probe_timeout,
+                ..Default::default()
+            },
         )
         .await
         .is_ok();
@@ -326,24 +365,20 @@ impl DnsEnumerator {
             return Err(DnsxError::invalid_input(format!("Invalid ASN: {}", asn)));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .user_agent(concat!("rdnsx/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| DnsxError::Other(format!("Failed to create HTTP client: {}", e)))?;
-
         // RIPEstat: free, no API key, covers all RIRs
-        match Self::try_ripestat(&client, &clean_asn).await {
+        match Self::try_ripestat(&self.http_client, &clean_asn).await {
             Ok(result) => Ok(result),
             Err(ripe_error) => {
                 info!("RIPEstat failed ({}), trying BGPView", ripe_error);
                 let url = format!("https://api.bgpview.io/asn/{}/prefixes", clean_asn);
-                let json = Self::get_json(&client, &url).await.map_err(|bgp_error| {
-                    DnsxError::Other(format!(
-                        "ASN lookup failed. RIPEstat: {}; BGPView: {}",
-                        ripe_error, bgp_error
-                    ))
-                })?;
+                let json = Self::get_json(&self.http_client, &url)
+                    .await
+                    .map_err(|bgp_error| {
+                        DnsxError::Other(format!(
+                            "ASN lookup failed. RIPEstat: {}; BGPView: {}",
+                            ripe_error, bgp_error
+                        ))
+                    })?;
                 Self::parse_asn_response(json, "BGPView", &clean_asn)
             }
         }
@@ -495,62 +530,31 @@ pub trait PassiveDnsSource: Send + Sync {
     async fn lookup(&self, domain: &str) -> Result<crate::enumeration_types::PassiveDnsResult>;
 }
 
-/// Active check of a few common names. Not passive: it sends queries for each
-/// name. Kept as a source so results are labelled "active_probe".
-pub struct LocalResolutionSource {
-    resolver_pool: Arc<ResolverPool>,
-}
-
-impl LocalResolutionSource {
-    pub fn new(resolver_pool: Arc<ResolverPool>) -> Self {
-        Self { resolver_pool }
-    }
-}
-
-#[async_trait::async_trait]
-impl PassiveDnsSource for LocalResolutionSource {
-    fn name(&self) -> &str {
-        "active_probe"
-    }
-
-    async fn lookup(&self, domain: &str) -> Result<crate::enumeration_types::PassiveDnsResult> {
-        use crate::enumeration_types::{PassiveDnsResult, PassiveSubdomain};
-
-        let mut result = PassiveDnsResult {
-            domain: domain.to_string(),
-            subdomains: Vec::new(),
-            historical_ips: Vec::new(),
-            last_seen: Some(chrono::Utc::now()),
-            data_sources: vec![self.name().to_string()],
-            source_errors: Vec::new(),
-        };
-
-        let common_prefixes = vec![
-            "www", "mail", "ftp", "admin", "api", "dev", "staging", "test",
-        ];
-
-        for prefix in common_prefixes {
-            let subdomain = format!("{}.{}", prefix, domain);
-
-            if let Ok((lookup, _)) = self.resolver_pool.query(&subdomain, RecordType::A).await {
-                if lookup.iter().next().is_some() {
-                    result.subdomains.push(PassiveSubdomain {
-                        name: subdomain,
-                        record_type: "A".to_string(),
-                        first_seen: chrono::Utc::now(),
-                        last_seen: chrono::Utc::now(),
-                        source: self.name().to_string(),
-                    });
-                }
-            }
-        }
-
-        Ok(result)
-    }
-}
-
 /// Certificate Transparency (crt.sh) passive source
-pub struct CrtShSource;
+pub struct CrtShSource {
+    client: reqwest::Client,
+}
+
+impl CrtShSource {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .user_agent(concat!("rdnsx/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { client }
+    }
+
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
+impl Default for CrtShSource {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait::async_trait]
 impl PassiveDnsSource for CrtShSource {
@@ -564,8 +568,7 @@ impl PassiveDnsSource for CrtShSource {
         let mut result = PassiveDnsResult {
             domain: domain.to_string(),
             subdomains: Vec::new(),
-            historical_ips: Vec::new(),
-            last_seen: Some(chrono::Utc::now()),
+            last_seen: None,
             data_sources: vec![self.name().to_string()],
             source_errors: Vec::new(),
         };
@@ -582,16 +585,17 @@ impl PassiveDnsSource for CrtShSource {
             )));
         }
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .user_agent(concat!("rdnsx/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| DnsxError::Other(e.to_string()))?;
-
-        // q=%.example.com (URL-encoded wildcard); the domain was validated above
-        let response = client
+        // q=%.example.com (URL-encoded wildcard); exclude expired & deduplicate to avoid timeouts
+        let query_pattern = format!("%.{}", domain);
+        let response = self
+            .client
             .get("https://crt.sh/")
-            .query(&[("q", format!("%.{}", domain).as_str()), ("output", "json")])
+            .query(&[
+                ("q", query_pattern.as_str()),
+                ("output", "json"),
+                ("exclude", "expired"),
+                ("deduplicate", "Y"),
+            ])
             .send()
             .await
             .map_err(|e| DnsxError::Other(format!("crt.sh request failed: {}", e)))?;
@@ -606,17 +610,32 @@ impl PassiveDnsSource for CrtShSource {
             .await
             .map_err(|e| DnsxError::Other(format!("Invalid crt.sh response: {}", e)))?;
 
-        // Track first/last certificate logging time per name
-        let mut seen: std::collections::HashMap<
-            String,
-            (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
-        > = std::collections::HashMap::new();
+        // Track real first/last certificate logging time per name (never fabricate wall-clock time)
+        let parse_ct_ts =
+            |val: Option<&serde_json::Value>| -> Option<chrono::DateTime<chrono::Utc>> {
+                let s = val.and_then(|t| t.as_str())?;
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .ok()
+                    .or_else(|| {
+                        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                            .or_else(|_| {
+                                chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S")
+                            })
+                            .ok()
+                            .map(|t| t.and_utc())
+                    })
+            };
+
+        type TimeSpan = (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        );
+        let mut seen: std::collections::HashMap<String, TimeSpan> =
+            std::collections::HashMap::new();
         for entry in entries {
-            let logged = entry
-                .get("entry_timestamp")
-                .and_then(|t| t.as_str())
-                .and_then(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f").ok())
-                .map(|t| t.and_utc());
+            let logged = parse_ct_ts(entry.get("entry_timestamp"))
+                .or_else(|| parse_ct_ts(entry.get("not_before")));
             let Some(name_value) = entry.get("name_value").and_then(|n| n.as_str()) else {
                 continue;
             };
@@ -626,10 +645,11 @@ impl PassiveDnsSource for CrtShSource {
                 if !is_subdomain {
                     continue;
                 }
-                let ts = logged.unwrap_or_else(chrono::Utc::now);
-                let span = seen.entry(clean).or_insert((ts, ts));
-                span.0 = span.0.min(ts);
-                span.1 = span.1.max(ts);
+                let span = seen.entry(clean).or_insert((logged, logged));
+                if let Some(ts) = logged {
+                    span.0 = Some(span.0.map_or(ts, |prev| prev.min(ts)));
+                    span.1 = Some(span.1.map_or(ts, |prev| prev.max(ts)));
+                }
             }
         }
 
@@ -644,7 +664,7 @@ impl PassiveDnsSource for CrtShSource {
                 source: self.name().to_string(),
             });
         }
-        result.last_seen = result.subdomains.iter().map(|s| s.last_seen).max();
+        result.last_seen = result.subdomains.iter().filter_map(|s| s.last_seen).max();
 
         Ok(result)
     }

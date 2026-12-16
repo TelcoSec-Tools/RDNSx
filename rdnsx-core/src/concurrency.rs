@@ -1,5 +1,7 @@
 //! Concurrent processing utilities for high-performance DNS scanning
 
+use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,9 +18,10 @@ use crate::types::DnsRecord;
 pub struct ConcurrencyConfig {
     /// Maximum concurrent requests
     pub max_concurrent: usize,
-    /// Batch size for processing
+    /// Batch size for chunked processing
     pub batch_size: usize,
-    /// Request timeout
+    /// Per-item safety timeout (`Duration::ZERO` disables the outer timeout when the
+    /// inner client already enforces per-query timeouts)
     pub timeout: Duration,
     /// Rate limit (requests per second, 0 = unlimited)
     pub rate_limit: u64,
@@ -36,7 +39,7 @@ impl Default for ConcurrencyConfig {
 }
 
 /// Performance metrics for concurrent processing
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ProcessingMetrics {
     pub total_domains: usize,
     pub successful_queries: usize,
@@ -44,6 +47,16 @@ pub struct ProcessingMetrics {
     pub total_query_time: Duration,
     pub average_query_time: Duration,
     pub queries_per_second: f64,
+}
+
+enum ItemOutcome {
+    Success {
+        records: Vec<DnsRecord>,
+        elapsed: Duration,
+    },
+    Failed {
+        elapsed: Duration,
+    },
 }
 
 /// Concurrent DNS query processor
@@ -72,7 +85,9 @@ where
     F: Fn(T) -> futures::future::BoxFuture<'static, Result<Vec<DnsRecord>>> + Send + Sync + 'static,
 {
     /// Create a new concurrent processor
-    pub fn new(config: ConcurrencyConfig, query_fn: F) -> Self {
+    pub fn new(mut config: ConcurrencyConfig, query_fn: F) -> Self {
+        config.max_concurrent = config.max_concurrent.max(1);
+        config.batch_size = config.batch_size.max(1);
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent));
         Self {
             config,
@@ -82,24 +97,29 @@ where
         }
     }
 
-    /// Process items concurrently with streaming
-    pub async fn process_stream<I>(&self, items: I) -> Result<(Vec<DnsRecord>, ProcessingMetrics)>
+    /// Process items concurrently, invoking `on_records` incrementally as each item completes
+    /// so callers can stream output without buffering the entire result set in memory.
+    pub async fn process_stream_for_each<I, H, Fut>(
+        &self,
+        items: I,
+        mut on_records: H,
+    ) -> Result<ProcessingMetrics>
     where
         I: Iterator<Item = T> + Send,
         T: Send + 'static,
+        H: FnMut(Vec<DnsRecord>) -> Fut,
+        Fut: Future<Output = Result<()>>,
     {
         let start_time = Instant::now();
-        let mut all_records = Vec::new();
         let mut metrics = ProcessingMetrics::default();
 
-        // Create rate limiter if needed
         let rate_limiter = if self.config.rate_limit > 0 {
             Some(RateLimiter::new(self.config.rate_limit))
         } else {
             None
         };
 
-        let mut count = 0;
+        let max_concurrent = self.config.max_concurrent.max(1);
         let semaphore = Arc::clone(&self.semaphore);
         let query_fn = Arc::clone(&self.query_fn);
         let timeout_duration = self.config.timeout;
@@ -111,64 +131,93 @@ where
                 let rate_limiter = rate_limiter.clone();
 
                 async move {
-                    let _permit = semaphore.acquire().await.unwrap();
+                    let _permit = semaphore
+                        .acquire()
+                        .await
+                        .expect("ConcurrentProcessor semaphore is never closed");
 
-                    // Apply rate limiting if configured
                     if let Some(ref limiter) = rate_limiter {
                         limiter.wait().await;
                     }
 
-                    // Execute query with timeout
-                    let result = timeout(timeout_duration, query_fn(item)).await;
+                    let item_start = Instant::now();
+                    let result = if timeout_duration.is_zero() {
+                        Ok(query_fn(item).await)
+                    } else {
+                        timeout(timeout_duration, query_fn(item)).await
+                    };
+                    let elapsed = item_start.elapsed();
 
                     match result {
-                        Ok(Ok(records)) => Ok::<_, DnsxError>(records),
+                        Ok(Ok(records)) => ItemOutcome::Success { records, elapsed },
                         Ok(Err(e)) => {
                             warn!("Query failed: {}", e);
-                            Ok(Vec::new())
+                            ItemOutcome::Failed { elapsed }
                         }
                         Err(_) => {
-                            warn!("Query timed out");
-                            Ok(Vec::new())
+                            warn!("Query timed out after {:?}", timeout_duration);
+                            ItemOutcome::Failed { elapsed }
                         }
                     }
                 }
             })
-            .buffer_unordered(self.config.max_concurrent);
+            .buffer_unordered(max_concurrent);
 
-        while let Some(result) = stream.next().await {
+        let mut count = 0usize;
+        while let Some(outcome) = stream.next().await {
             count += 1;
-            match result {
-                Ok(records) => {
-                    all_records.extend(records);
+            match outcome {
+                ItemOutcome::Success { records, elapsed } => {
                     metrics.successful_queries += 1;
+                    metrics.total_query_time += elapsed;
+                    if !records.is_empty() {
+                        on_records(records).await?;
+                    }
                 }
-                Err(e) => {
-                    warn!("Stream processing error: {}", e);
+                ItemOutcome::Failed { elapsed } => {
                     metrics.failed_queries += 1;
+                    metrics.total_query_time += elapsed;
                 }
             }
         }
 
         metrics.total_domains = count;
 
-        // Calculate final metrics
-        let total_time = start_time.elapsed();
+        let wall_time = start_time.elapsed();
         if metrics.total_domains > 0 {
-            metrics.average_query_time = total_time / metrics.total_domains as u32;
+            metrics.average_query_time =
+                metrics.total_query_time / (metrics.total_domains.min(u32::MAX as usize) as u32);
         }
-        if total_time.as_secs_f64() > 0.0 {
-            metrics.queries_per_second = metrics.total_domains as f64 / total_time.as_secs_f64();
+        if wall_time.as_secs_f64() > 0.0 {
+            metrics.queries_per_second = metrics.total_domains as f64 / wall_time.as_secs_f64();
         }
 
         info!(
-            "Processed {} domains in {:.2}s ({:.1} qps, avg: {:.1}ms)",
+            "Processed {} domains in {:.2}s ({:.1} qps, avg latency: {:.1}ms, ok: {}, failed: {})",
             metrics.total_domains,
-            total_time.as_secs_f64(),
+            wall_time.as_secs_f64(),
             metrics.queries_per_second,
-            metrics.average_query_time.as_millis()
+            metrics.average_query_time.as_secs_f64() * 1000.0,
+            metrics.successful_queries,
+            metrics.failed_queries,
         );
 
+        Ok(metrics)
+    }
+
+    /// Process items concurrently and collect all records into a vector
+    pub async fn process_stream<I>(&self, items: I) -> Result<(Vec<DnsRecord>, ProcessingMetrics)>
+    where
+        I: Iterator<Item = T> + Send,
+        T: Send + 'static,
+    {
+        let mut all_records = Vec::new();
+        let metrics = self
+            .process_stream_for_each(items, |records| {
+                all_records.extend(records);
+                async { Ok(()) }
+            })
+            .await?;
         Ok((all_records, metrics))
     }
 }
@@ -224,48 +273,63 @@ pub struct DomainStreamer<R> {
     buffer_size: usize,
 }
 
+impl DomainStreamer<std::io::BufReader<std::fs::File>> {
+    /// Open a domain list file using a buffered reader of `buffer_size` bytes
+    pub fn open(path: impl AsRef<Path>, buffer_size: usize) -> Result<Self> {
+        let cap = buffer_size.max(1024);
+        let file = std::fs::File::open(path.as_ref()).map_err(|e| {
+            DnsxError::Other(format!(
+                "Failed to open domain list {}: {}",
+                path.as_ref().display(),
+                e
+            ))
+        })?;
+        Ok(Self {
+            reader: std::io::BufReader::with_capacity(cap, file),
+            buffer_size: cap,
+        })
+    }
+}
+
 impl<R: std::io::BufRead> DomainStreamer<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader,
-            buffer_size: 8192, // 8KB buffer
+            buffer_size: 8192, // 8KB default chunk hint
         }
     }
 
     pub fn with_buffer_size(mut self, size: usize) -> Self {
-        self.buffer_size = size;
+        self.buffer_size = size.max(1024);
         self
+    }
+
+    /// Configured buffer size in bytes
+    pub fn buffer_size(&self) -> usize {
+        self.buffer_size
     }
 
     /// Stream domains one by one without loading everything into memory
     pub fn stream_domains(self) -> impl Iterator<Item = Result<String>> {
         let mut lines = self.reader.lines();
 
-        std::iter::from_fn(move || {
+        std::iter::from_fn(move || loop {
             match lines.next() {
                 Some(Ok(line)) => {
                     let trimmed = line.trim();
                     if trimmed.is_empty() || trimmed.starts_with('#') {
-                        // Skip empty lines and comments, continue to next
-                        Some(Ok(String::new())) // Will be filtered out
-                    } else {
-                        Some(Ok(trimmed.to_string()))
+                        continue;
                     }
+                    return Some(Ok(trimmed.to_string()));
                 }
-                Some(Err(e)) => Some(Err(DnsxError::Other(format!("IO error: {}", e)))),
-                None => None,
-            }
-        })
-        .filter_map(|result| {
-            match result {
-                Ok(s) if s.is_empty() => None, // Filter out empty lines
-                other => Some(other),
+                Some(Err(e)) => return Some(Err(DnsxError::Other(format!("IO error: {}", e)))),
+                None => return None,
             }
         })
     }
 }
 
-/// Adaptive batch sizer based on performance metrics
+/// Adaptive chunk sizer for streaming batches based on observed throughput
 pub struct AdaptiveBatchSizer {
     current_size: usize,
     min_size: usize,
@@ -276,23 +340,25 @@ pub struct AdaptiveBatchSizer {
 
 impl AdaptiveBatchSizer {
     pub fn new(initial_size: usize, min_size: usize, max_size: usize) -> Self {
+        let min_size = min_size.max(1);
+        let max_size = max_size.max(min_size);
         Self {
-            current_size: initial_size,
+            current_size: initial_size.clamp(min_size, max_size),
             min_size,
             max_size,
-            target_qps: 1000.0,     // Target 1000 queries per second
-            adjustment_factor: 1.2, // Adjust by 20%
+            target_qps: 1000.0,
+            adjustment_factor: 1.2,
         }
     }
 
-    /// Adjust batch size based on current performance
+    /// Adjust chunk size based on observed QPS: grow chunks when throughput exceeds
+    /// target to amortize scheduling overhead, and shrink chunks when throughput drops
+    /// so progress feedback and backpressure stay responsive.
     pub fn adjust(&mut self, current_qps: f64) {
         if current_qps > self.target_qps * 1.1 {
-            // Too fast, increase batch size
             self.current_size =
                 ((self.current_size as f64 * self.adjustment_factor) as usize).min(self.max_size);
         } else if current_qps < self.target_qps * 0.9 {
-            // Too slow, decrease batch size
             self.current_size =
                 ((self.current_size as f64 / self.adjustment_factor) as usize).max(self.min_size);
         }
@@ -325,13 +391,54 @@ mod tests {
     fn test_adaptive_batch_sizer() {
         let mut sizer = AdaptiveBatchSizer::new(100, 10, 1000);
 
-        // Test increasing batch size (high QPS)
+        // High throughput grows chunk size
         sizer.adjust(1200.0);
         assert!(sizer.current_size() > 100);
 
-        // Test decreasing batch size (low QPS)
+        // Low throughput shrinks chunk size
         let before_decrease = sizer.current_size();
         sizer.adjust(800.0);
         assert!(sizer.current_size() < before_decrease);
+    }
+
+    #[test]
+    fn domain_streamer_skips_comments_and_blanks() {
+        let input = b"# header comment\n\n  example.com  \n   # another comment\napi.example.com\n";
+        let streamer = DomainStreamer::new(&input[..]).with_buffer_size(4096);
+        assert_eq!(streamer.buffer_size(), 4096);
+        let domains: Vec<String> = streamer
+            .stream_domains()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(domains, vec!["example.com", "api.example.com"]);
+    }
+
+    #[tokio::test]
+    async fn processor_tracks_failures_and_latency() {
+        let processor = ConcurrentProcessor::new(
+            ConcurrencyConfig {
+                max_concurrent: 4,
+                batch_size: 10,
+                timeout: Duration::from_secs(1),
+                rate_limit: 0,
+            },
+            |domain: String| {
+                Box::pin(async move {
+                    if domain == "fail.test" {
+                        Err(DnsxError::resolve("simulated error"))
+                    } else {
+                        Ok(Vec::new())
+                    }
+                })
+            },
+        );
+
+        let (_, metrics) = processor
+            .process_stream(vec!["ok1.test".to_string(), "fail.test".to_string()].into_iter())
+            .await
+            .unwrap();
+        assert_eq!(metrics.total_domains, 2);
+        assert_eq!(metrics.successful_queries, 1);
+        assert_eq!(metrics.failed_queries, 1);
     }
 }

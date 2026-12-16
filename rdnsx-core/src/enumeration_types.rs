@@ -18,7 +18,6 @@ pub struct Ipv6EnumerationResult {
 pub struct PassiveDnsResult {
     pub domain: String,
     pub subdomains: Vec<PassiveSubdomain>,
-    pub historical_ips: Vec<HistoricalIp>,
     pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
     pub data_sources: Vec<String>,
     /// Sources that failed, with the reason
@@ -31,17 +30,9 @@ pub struct PassiveDnsResult {
 pub struct PassiveSubdomain {
     pub name: String,
     pub record_type: String,
-    pub first_seen: chrono::DateTime<chrono::Utc>,
-    pub last_seen: chrono::DateTime<chrono::Utc>,
+    pub first_seen: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
     pub source: String,
-}
-
-/// Historical IP address information
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HistoricalIp {
-    pub ip: IpAddr,
-    pub first_seen: chrono::DateTime<chrono::Utc>,
-    pub last_seen: chrono::DateTime<chrono::Utc>,
 }
 
 /// DNS server fingerprint

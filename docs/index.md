@@ -23,7 +23,6 @@ reading_time: 8
   <meta itemprop="programmingLanguage" content="Rust" />
   <meta itemprop="applicationCategory" content="DeveloperApplication" />
   <meta itemprop="offers" content="Free" />
-  <meta itemprop="aggregateRating" content="5.0" />
 </div>
 
 **Master DNS reconnaissance with the fastest toolkit written in Rust for cybersecurity and network analysis**

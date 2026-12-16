@@ -33,14 +33,10 @@ pub fn origin_query_name(ip: &IpAddr) -> String {
             format!("{}.{}.{}.{}.origin.asn.cymru.com", o[3], o[2], o[1], o[0])
         }
         IpAddr::V6(v6) => {
-            let nibbles: Vec<String> = v6
-                .octets()
-                .iter()
-                .flat_map(|b| [b >> 4, b & 0x0f])
-                .rev()
-                .map(|n| format!("{:x}", n))
-                .collect();
-            format!("{}.origin6.asn.cymru.com", nibbles.join("."))
+            format!(
+                "{}.origin6.asn.cymru.com",
+                crate::utils::ipv6_reverse_nibbles(v6)
+            )
         }
     }
 }

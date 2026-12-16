@@ -21,8 +21,13 @@ pub struct CacheKey {
 
 impl CacheKey {
     pub fn new(domain: impl Into<String>, record_type: RecordType) -> Self {
+        let normalized = domain
+            .into()
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         Self {
-            domain: domain.into(),
+            domain: normalized,
             record_type,
         }
     }
@@ -187,17 +192,16 @@ impl DnsCache {
     /// Evict oldest entries based on cached_at timestamp
     fn evict_oldest(&self, cache: &mut HashMap<CacheKey, CachedResponse>) {
         let to_remove = (cache.len() / 10).max(1);
-        let mut entries: Vec<(&CacheKey, Instant)> =
-            cache.iter().map(|(k, v)| (k, v.cached_at)).collect();
-        entries.sort_by_key(|&(_, cached_at)| cached_at);
-
-        let keys_to_remove: Vec<CacheKey> = entries
-            .into_iter()
-            .take(to_remove)
-            .map(|(k, _)| k.clone())
+        let mut entries: Vec<(CacheKey, Instant)> = cache
+            .iter()
+            .map(|(k, v)| (k.clone(), v.cached_at))
             .collect();
+        if to_remove < entries.len() {
+            entries.select_nth_unstable_by_key(to_remove, |&(_, cached_at)| cached_at);
+            entries.truncate(to_remove);
+        }
 
-        for key in keys_to_remove {
+        for (key, _) in entries {
             cache.remove(&key);
         }
     }
@@ -333,22 +337,21 @@ mod tests {
     use super::*;
 
     fn create_test_record(domain: &str, record_type: RecordType) -> DnsRecord {
-        DnsRecord {
-            domain: domain.to_string(),
+        DnsRecord::new(
+            domain.to_string(),
             record_type,
-            value: crate::types::RecordValue::Domain("test.example.com".to_string()),
-            ttl: 300,
-            response_code: ResponseCode::NoError,
-            resolver: "127.0.0.1".to_string(),
-            timestamp: std::time::SystemTime::now(),
-            query_time_ms: 10.5,
-        }
+            crate::types::RecordValue::Domain("test.example.com".to_string()),
+            300,
+            ResponseCode::NoError,
+            "127.0.0.1".to_string(),
+            10.5,
+        )
     }
 
     #[test]
     fn test_cache_key() {
         let key1 = CacheKey::new("example.com", RecordType::A);
-        let key2 = CacheKey::new("example.com", RecordType::A);
+        let key2 = CacheKey::new("EXAMPLE.COM.", RecordType::A);
         let key3 = CacheKey::new("example.com", RecordType::Aaaa);
 
         assert_eq!(key1, key2);
@@ -376,20 +379,54 @@ mod tests {
 
     #[tokio::test]
     async fn test_cached_client() {
-        use crate::client::DnsxClient;
-        use crate::config::DnsxOptions;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let client = DnsxClient::with_options(DnsxOptions::default()).unwrap();
+        struct CountingDnsClient {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl DnsQuery for CountingDnsClient {
+            async fn query_response(
+                &self,
+                domain: &str,
+                record_type: RecordType,
+            ) -> Result<QueryResponse> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(QueryResponse {
+                    domain: domain.to_string(),
+                    record_type,
+                    response_code: ResponseCode::NoError,
+                    resolver: "127.0.0.1:53".to_string(),
+                    query_time_ms: 1.5,
+                    records: vec![create_test_record(domain, record_type)],
+                })
+            }
+        }
+
+        let client = CountingDnsClient {
+            calls: AtomicUsize::new(0),
+        };
         let cache = DnsCache::new(100, Duration::from_secs(60));
         let cached_client = CachedDnsClient::new(client, cache);
 
-        // This will actually query (no cache yet)
-        let _result1 = cached_client.query("example.com", RecordType::A).await;
+        // First query populates cache
+        let result1 = cached_client
+            .query("example.com", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(result1.len(), 1);
 
-        // This should hit cache (if the first query succeeded)
+        // Second query with different case and trailing dot must hit cache
+        let result2 = cached_client
+            .query("EXAMPLE.COM.", RecordType::A)
+            .await
+            .unwrap();
+        assert_eq!(result2.len(), 1);
+        assert_eq!(cached_client.client.calls.load(Ordering::SeqCst), 1);
+
         let stats = cached_client.cache_stats();
-        if stats.total_entries > 0 {
-            assert_eq!(stats.valid_entries, 1);
-        }
+        assert_eq!(stats.total_entries, 1);
+        assert_eq!(stats.valid_entries, 1);
     }
 }

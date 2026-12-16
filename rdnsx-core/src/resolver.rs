@@ -21,11 +21,13 @@ use crate::utils;
 pub struct ResolverPool {
     /// Resolvers with their addresses; the first one is the primary
     resolvers: Vec<(Arc<TokioResolver>, String)>,
+    /// Lazily initialized DNSSEC-validating resolvers (same servers)
+    validated_resolvers: std::sync::OnceLock<Vec<(Arc<TokioResolver>, String)>>,
     /// Concurrency semaphore
     semaphore: Arc<Semaphore>,
     /// Per-attempt query timeout
     timeout: Duration,
-    /// Attempts per resolver (hickory retries internally)
+    /// Attempts per resolver before failing over
     attempts: u32,
     /// Round-robin index for load balancing
     rr_index: std::sync::atomic::AtomicUsize,
@@ -69,9 +71,9 @@ impl ResolverPool {
             resolver_configs.push(addr);
         }
 
+        let attempts = options.retries.max(1);
         let mut resolver_opts = ResolverOpts::default();
         resolver_opts.timeout = options.timeout;
-        let attempts = options.retries.max(1);
         resolver_opts.attempts = attempts as usize;
         resolver_opts.validate = false; // Don't validate, just resolve
         resolver_opts.use_hosts_file = ResolveHosts::Never; // Don't use hosts file
@@ -92,6 +94,7 @@ impl ResolverPool {
 
         Ok(Self {
             resolvers: pool,
+            validated_resolvers: std::sync::OnceLock::new(),
             semaphore: Arc::new(Semaphore::new(options.concurrency.max(1))),
             timeout: options.timeout,
             attempts,
@@ -231,29 +234,79 @@ impl ResolverPool {
         &self.resolvers[0].1
     }
 
+    /// Configured per-attempt query timeout
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Apply the pool's global rate limiter (used by direct/raw queries)
+    pub async fn throttle(&self) {
+        if let Some(limiter) = &self.rate_limiter {
+            limiter.wait().await;
+        }
+    }
+
+    /// Build or fetch cached DNSSEC-validating resolvers for all configured servers
+    fn get_validated_resolvers(&self) -> Result<&Vec<(Arc<TokioResolver>, String)>> {
+        if let Some(pool) = self.validated_resolvers.get() {
+            return Ok(pool);
+        }
+
+        let mut opts = ResolverOpts::default();
+        opts.timeout = self.timeout;
+        opts.attempts = self.attempts as usize;
+        opts.validate = true;
+        opts.use_hosts_file = ResolveHosts::Never;
+
+        let mut pool = Vec::with_capacity(self.resolvers.len());
+        for (_, addr) in &self.resolvers {
+            let config = create_resolver_config(std::slice::from_ref(addr))?;
+            let resolver = build_resolver(config, opts.clone())?;
+            pool.push((Arc::new(resolver), addr.clone()));
+        }
+
+        let _ = self.validated_resolvers.set(pool);
+        Ok(self.validated_resolvers.get().expect("just initialized"))
+    }
+
     /// Look up `domain` with DNSSEC validation enabled (hickory's validator, anchored
     /// at the IANA root key). Succeeds only if the answer, or the proof of
     /// non-existence, validates.
     pub async fn validated_lookup(&self, domain: &str, record_type: RecordType) -> Result<()> {
-        let mut opts = ResolverOpts::default();
-        opts.timeout = self.timeout;
-        opts.validate = true;
-        opts.use_hosts_file = ResolveHosts::Never;
-        let config = create_resolver_config(&[self.resolvers[0].1.clone()])?;
-        let resolver = build_resolver(config, opts)?;
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|e| DnsxError::Other(format!("Failed to acquire semaphore: {}", e)))?;
+        self.throttle().await;
 
         let name = hickory_resolver::proto::rr::Name::parse(domain, None)
             .map_err(|e| DnsxError::invalid_input(format!("Invalid domain name: {}", e)))?;
-        match tokio::time::timeout(
-            self.timeout * 4,
-            resolver.lookup(name, record_type.to_hickory()),
-        )
-        .await
-        {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => Err(DnsxError::resolve(e.to_string())),
-            Err(_) => Err(DnsxError::resolve("validation timed out")),
+
+        let resolvers = self.get_validated_resolvers()?;
+        let total = resolvers.len();
+        let start = self
+            .rr_index
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % total;
+        let budget = self.timeout.saturating_mul(4);
+        let mut last_err = String::from("validation failed");
+
+        for offset in 0..total {
+            let (resolver, addr) = &resolvers[(start + offset) % total];
+            match tokio::time::timeout(
+                budget,
+                resolver.lookup(name.clone(), record_type.to_hickory()),
+            )
+            .await
+            {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => last_err = format!("{}: {}", addr, e),
+                Err(_) => last_err = format!("{}: validation timed out", addr),
+            }
         }
+
+        Err(DnsxError::resolve(last_err))
     }
 
     /// Addresses of all configured resolvers, primary first
